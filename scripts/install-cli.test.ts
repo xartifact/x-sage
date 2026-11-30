@@ -21,6 +21,25 @@ const REPO = resolve(import.meta.dir, "..");
 const INSTALLER = join(REPO, "scripts/install-cli.sh");
 const CLI_SOURCES = ["index.ts", "config.ts", "build-info.ts"];
 
+/**
+ * Skill directories the repository actually ships.
+ *
+ * Discovered rather than listed: a skill added to `skills/` but missing from the
+ * installer is invisible to every installed machine, which is a real regression
+ * (the CLI and project skills shipped that way for months). Discovery makes the
+ * disagreement fail a test instead of failing silently.
+ */
+async function repoSkills(): Promise<string[]> {
+  const entries = await readdir(join(REPO, "skills"), { withFileTypes: true });
+  const names: string[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    if (await Bun.file(join(REPO, "skills", entry.name, "SKILL.md")).exists()) names.push(entry.name);
+  }
+  return names.sort();
+}
+
+let SKILL_NAMES: string[] = [];
 interface Fixture {
   root: string;
   sha: string;
@@ -46,15 +65,18 @@ beforeAll(async () => {
   // Source tree laid out like the repository, so the installer's paths resolve.
   const tree = join(root, "tree");
   await mkdir(join(tree, "apps/cli/src"), { recursive: true });
-  await mkdir(join(tree, "skills/x-sage-kb"), { recursive: true });
+  SKILL_NAMES = await repoSkills();
+  for (const skill of SKILL_NAMES) {
+    await mkdir(join(tree, "skills", skill), { recursive: true });
+    await Bun.write(
+      join(tree, "skills", skill, "SKILL.md"),
+      await Bun.file(join(REPO, "skills", skill, "SKILL.md")).text(),
+    );
+  }
   for (const file of CLI_SOURCES) {
     await Bun.write(join(tree, "apps/cli/src", file), await Bun.file(join(REPO, "apps/cli/src", file)).text());
   }
   await Bun.write(join(tree, "apps/cli/package.json"), await Bun.file(join(REPO, "apps/cli/package.json")).text());
-  await Bun.write(
-    join(tree, "skills/x-sage-kb/SKILL.md"),
-    await Bun.file(join(REPO, "skills/x-sage-kb/SKILL.md")).text(),
-  );
 
   await sh(root, "git", "init", "-q", "-b", "main", tree);
   await sh(tree, "git", "add", "-A");
@@ -85,7 +107,7 @@ beforeAll(async () => {
   };
   for (const file of CLI_SOURCES) await copy(`apps/cli/src/${file}`, `apps/cli/src/${file}`);
   await copy("apps/cli/package.json", "apps/cli/package.json");
-  await copy("skills/x-sage-kb/SKILL.md", "skills/x-sage-kb/SKILL.md");
+  for (const skill of SKILL_NAMES) await copy(`skills/${skill}/SKILL.md`, `skills/${skill}/SKILL.md`);
   // API endpoint used only when git is unavailable; harmless to provide.
   await Bun.write(join(www, "api/commits/main"), JSON.stringify({ sha }));
 
@@ -116,17 +138,19 @@ afterAll(async () => {
 async function addCommit(label: string, options: { marker?: string } = {}): Promise<string> {
   const tree = join(fixture.root, `tree-${label}`);
   await mkdir(join(tree, "apps/cli/src"), { recursive: true });
-  await mkdir(join(tree, "skills/x-sage-kb"), { recursive: true });
+  for (const skill of SKILL_NAMES) {
+    await mkdir(join(tree, "skills", skill), { recursive: true });
+    await Bun.write(
+      join(tree, "skills", skill, "SKILL.md"),
+      await Bun.file(join(fixture.root, "tree/skills", skill, "SKILL.md")).text(),
+    );
+  }
   for (const file of CLI_SOURCES) {
     await Bun.write(join(tree, "apps/cli/src", file), await Bun.file(join(fixture.root, "tree/apps/cli/src", file)).text());
   }
   const pkg = JSON.parse(await Bun.file(join(fixture.root, "tree/apps/cli/package.json")).text());
   pkg.version = `9.9.${options.marker ?? label}`.replace(/[^0-9.]/g, "") || "9.9.9";
   await Bun.write(join(tree, "apps/cli/package.json"), JSON.stringify(pkg, null, 2));
-  await Bun.write(
-    join(tree, "skills/x-sage-kb/SKILL.md"),
-    await Bun.file(join(fixture.root, "tree/skills/x-sage-kb/SKILL.md")).text(),
-  );
 
   await sh(fixture.root, "git", "init", "-q", "-b", "main", tree);
   await sh(tree, "git", "add", "-A");
@@ -143,7 +167,7 @@ async function addCommit(label: string, options: { marker?: string } = {}): Prom
   };
   for (const file of CLI_SOURCES) await copy(`apps/cli/src/${file}`, `apps/cli/src/${file}`);
   await copy("apps/cli/package.json", "apps/cli/package.json");
-  await copy("skills/x-sage-kb/SKILL.md", "skills/x-sage-kb/SKILL.md");
+  for (const skill of SKILL_NAMES) await copy(`skills/${skill}/SKILL.md`, `skills/${skill}/SKILL.md`);
   return sha;
 }
 
@@ -214,11 +238,58 @@ describe("installer behaviour", () => {
       const installed = await readFile(join(skills, "x-sage-kb/SKILL.md"), "utf-8");
       expect(installed).toContain("name: x-sage-kb");
       expect(installed).toContain("refine-body");
-      // The old content must survive somewhere, named so a user can find it.
-      const { readdir } = await import("node:fs/promises");
-      const backups = (await readdir(skills)).filter((name) => name.startsWith("x-sage-kb.backup-"));
-      expect(backups).toHaveLength(1);
-      expect(await readFile(join(skills, backups[0]!, "SKILL.md"), "utf-8")).toBe("USER OWNED\n");
+      // The old content must survive somewhere, named so a user can find it —
+      // but never inside the skills directory: a backup directory there holds a
+      // SKILL.md, so every later run would register another `x-sage-kb`.
+      const backups = (await readdir(skills)).filter((name) => name.includes(".backup-"));
+      expect(backups).toHaveLength(0);
+      const backupDir = join(prefix, "lib/x-sage/skill-backups");
+      const saved = (await readdir(backupDir)).filter((name) => name.startsWith("x-sage-kb.backup-"));
+      expect(saved).toHaveLength(1);
+      expect(await readFile(join(backupDir, saved[0]!, "SKILL.md"), "utf-8")).toBe("USER OWNED\n");
+    } finally {
+      await rm(prefix, { recursive: true, force: true });
+    }
+  });
+
+  test("skill backups left in the skills directory by an older install are moved out", async () => {
+    // A directory under a skill root that holds a SKILL.md registers as a skill.
+    // Backups parked there therefore surface as duplicate `x-sage-kb` entries,
+    // and the oldest one can win the name. The installer must clean up after its
+    // own earlier behaviour, not only avoid repeating it.
+    const { prefix, skills } = await freshPrefix("migrate");
+    try {
+      await mkdir(join(skills, "x-sage-kb.backup-20260101T000000Z"), { recursive: true });
+      await writeFile(join(skills, "x-sage-kb.backup-20260101T000000Z/SKILL.md"), "STALE\n");
+
+      const result = await runInstaller(installEnv(prefix, skills));
+      expect(result.code).toBe(0);
+      expect(result.output).toContain("moved duplicate skill out of");
+
+      expect((await readdir(skills)).filter((name) => name.includes(".backup-"))).toHaveLength(0);
+      const backupDir = join(prefix, "lib/x-sage/skill-backups");
+      expect(await readFile(join(backupDir, "x-sage-kb.backup-20260101T000000Z/SKILL.md"), "utf-8")).toBe("STALE\n");
+    } finally {
+      await rm(prefix, { recursive: true, force: true });
+    }
+  });
+
+  test("installs every skill the repository ships, not just one", async () => {
+    // The CLI and project skills existed in the repo for months while the
+    // installer only knew about `x-sage-kb`, so no machine ever received them.
+    // Discovery here means a newly added skill fails this test until the
+    // installer's list agrees with the repository.
+    const { prefix, skills } = await freshPrefix("allskills");
+    try {
+      const result = await runInstaller(installEnv(prefix, skills));
+      expect(result.code).toBe(0);
+
+      const installed = (await readdir(skills)).sort();
+      expect(installed).toEqual(SKILL_NAMES);
+      for (const skill of SKILL_NAMES) {
+        const text = await readFile(join(skills, skill, "SKILL.md"), "utf-8");
+        expect(text).toContain(`name: ${skill}`);
+      }
     } finally {
       await rm(prefix, { recursive: true, force: true });
     }
@@ -246,7 +317,8 @@ describe("installer behaviour", () => {
 
       // Make the skill install fail after the link and wrapper have switched.
       const skillTarget = join(skills, "x-sage-kb");
-      const backupBefore = (await readdir(skills)).filter((n) => n.includes(".backup-")).length;
+      const backupDir = join(prefix, "lib/x-sage/skill-backups");
+      const backupBefore = (await readdir(backupDir)).length;
       await chmod(skillTarget, 0o500);
 
       const third = await runInstaller(installEnv(prefix, skills, { X_SAGE_REF: v2 }));
@@ -259,7 +331,8 @@ describe("installer behaviour", () => {
       expect(existsSync(entry)).toBe(true);
       expect((await sh(prefix, entry, "--version")).trim()).toContain(`commit ${v2}`);
       expect((await sh(prefix, "readlink", join(prefix, "lib/x-sage/current"))).trim()).toBe(currentAfterUpgrade);
-      expect((await readdir(skills)).filter((n) => n.includes(".backup-")).length).toBe(backupBefore);
+      expect((await readdir(backupDir)).length).toBe(backupBefore);
+      expect((await readdir(skills)).filter((n) => n.includes(".backup-"))).toHaveLength(0);
     } finally {
       await rm(prefix, { recursive: true, force: true });
     }

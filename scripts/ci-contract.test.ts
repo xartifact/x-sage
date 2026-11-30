@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { existsSync, readdirSync } from "node:fs";
 import { resolve } from "node:path";
 
 /**
@@ -331,7 +332,8 @@ describe("client install", () => {
     expect(resolve).toBeGreaterThan(-1);
     expect(fetchLoop).toBeGreaterThan(resolve);
     expect(script).toContain('"$BASE/$COMMIT/apps/cli/src/$file"');
-    expect(script).toContain('"$BASE/$COMMIT/skills/x-sage-kb/$file"');
+    // Skills download from the same pinned commit, one directory per skill.
+    expect(script).toContain('"$BASE/$COMMIT/skills/$skill/$file"');
     // No download path may still use the floating ref.
     expect(script).not.toMatch(/\$BASE\/\$REF/);
   });
@@ -422,6 +424,28 @@ describe("client install", () => {
     // up running a stale client that looks freshly installed.
     expect(readme).toContain("command -v -a x-sage");
     expect(await installer()).toContain("comes first on PATH");
+  });
+
+  test("the installer lists every skill directory the repository ships", async () => {
+    // A skill that exists in the repo but not in the installer reaches no
+    // machine: `x-sage-kb` was the only listed one while the CLI and project
+    // skills sat unused for months. Compare the two lists directly.
+    const script = await installer();
+    const listed = script
+      .slice(script.indexOf("SKILL_NAMES="), script.indexOf("\n", script.indexOf("SKILL_NAMES=")))
+      .replace(/^SKILL_NAMES="/, "")
+      .replace(/"$/, "")
+      .split(/\s+/)
+      .filter(Boolean)
+      .sort();
+
+    const shipped: string[] = [];
+    for (const entry of readdirSync(resolve(ROOT, "skills"), { withFileTypes: true })) {
+      if (entry.isDirectory() && existsSync(resolve(ROOT, "skills", entry.name, "SKILL.md"))) {
+        shipped.push(entry.name);
+      }
+    }
+    expect(listed).toEqual(shipped.sort());
   });
 });
 

@@ -24,12 +24,14 @@ x-sage 是一个**概念知识库**：不是文档库，也不是向量检索。
 
 **分层按「定义依赖」排序，不是按重要性。** 越底层越少依赖其他概念，越高层越依赖下层：
 
-| 层 | 名称 | 判定标准 | 当前 |
+| 层 | 名称 | 判定标准 | 举例 |
 |---|---|---|---|
-| L0 | 公理 | 无法用系统内其他概念定义，只能自然语言描述 | 4（agent / value / context / tension） |
-| L1 | 核心 | 用 L0 定义的主干词汇，大多数讨论都会出现 | 5（goal / need / constraint / decision / risk） |
-| L2 | 支撑 | 用 L0+L1 定义的细化，只在特定语境相关 | 11（goal-drift / pseudo-need / xartifact-product-matrix …） |
-| L3 | 实例 | 某个 L1/L2 在具体场景的落地，会随实践变化 | 21（adr-template / x-herald-gateway / vivid-render-engine …） |
+| L0 | 公理 | 无法用系统内其他概念定义，只能自然语言描述 | agent / value / context / tension |
+| L1 | 核心 | 用 L0 定义的主干词汇，大多数讨论都会出现 | goal / need / constraint / decision / risk |
+| L2 | 支撑 | 用 L0+L1 定义的细化，只在特定语境相关 | goal-drift / pseudo-need |
+| L3 | 实例 | 某个 L1/L2 在具体场景的落地，会随实践变化 | adr-template / x-herald-gateway |
+
+具体数量以 `x-sage meta` 或 `x-sage manifest` 为准；本表只给判定标准和典型例子。
 
 **推理含义**：推演时必须先加载 L0 再展开 L1——因为 L1 的定义依赖 L0。向上是归纳
 （从 L3 案例找原则），向下是演绎（从 L0 推具体）。
