@@ -96,8 +96,11 @@ x-sage edges <id> [--type T] [--dir in|out|both] [--derived] [--json]
 - **`apps/viz/public/graph.json`**：从 viz 初次提交起就没人读写（`useGraphData` 只取
   `graph-data.json`），内容停在 36 条边。已删除，避免被误当数据源。
 
-## 未处理（发现但不在本次范围）
+## 已解决（原"未处理"清单）
 
-- `x-sage frontier add` 会重写 `frontier.md`，抹掉"概念内张力"和"L2→L3 待展开方向"两节。
-  这是既有 bug，与本次改动无关。已用 `git checkout` 复原文件。
-- KB 里 5 个 L3 与 3 个协议文件未被 git 跟踪（目录早于本次会话存在）。
+- **`x-sage frontier add` 重写文件**：`db2baf7`（2026-11-13）改为在「未决概念」表末行后插入一行，
+  其余字节不动。回归由 `apps/cli/src/index.test.ts` 的
+  "frontier add appends one row and leaves the other sections alone" 守住。
+- **KB 里 L3 与协议文件未被 git 跟踪**：`1c4096e` 已纳入跟踪，`git ls-files` 与目录一致。
+
+历史记录见本节之前的条目；它们描述的是当时的状态，不是当前实现。

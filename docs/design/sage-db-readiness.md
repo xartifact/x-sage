@@ -1,52 +1,81 @@
 # sage-db real-KB readiness
 
-Updated: 2026-11-20. The user authorized continued implementation and a complete
-real-KB switch when ready. x-cart was declined earlier for this work.
+Updated: 2026-11-28. History: the 2026-11-20 assessment below said "not ready"; the
+real-KB switch has since been performed. This file now leads with the activated state
+and keeps every earlier bounded capture as immutable history.
 
 ## Decision
 
-**Not ready for activation. Continue kernel, query, service and migration implementation.** P1 acceptance covers
-its bounded software/storage scope; it is not acceptance of the business kernel,
-service or migration tooling. The later named x99 OS policy is a separately qualified
-component, bounded to its kernel/filesystem/device assumptions.
+**Activated on 2026-11-27; still short of a finished product.** The Bun public
+entry serves REST and the knowledge base authority is the Rust `sage-db` service on
+the same host. `sage-db/README.md` carries the verified activation record and the
+limitations that survive activation.
 
-The local registry currently names only `kb/default`. At assessment it has no
-`knowledge.db`, so `packages/service/src/authority.ts` and `store/schema.ts` select
-Markdown authority. This is a local-file observation, not an inspection of a
-running deployment. No real KB data or routing was changed.
+What activation does **not** claim:
 
-## Actual deployment source (read-only observation, 2026-11-19)
+- **Format is not frozen.** `format major 0`; `crates/format/src/lib.rs` says nothing
+  here is a compatibility promise. An upgrade may require an offline migration.
+- **Incomplete lifecycles.** Term retirement has no kernel command (the
+  `TermRetired` event is registered in the format layer only). V7 lifecycle and
+  reference obligations stay with kernel.
+- **No power-loss or media-durability proof.** Durable ACK, the named x99
+  kernel/Btrfs backend and the process-kill harness are separate scopes.
+- **Single node.** No multi-process writers, cross-KB transactions, HA or replicas.
+- **Search and cache are not in sage-db.** `crates/query` has no BM25 or cache;
+  REST `search` matches the manifest projection inside the Bun service.
 
-The active target is x99: Linux7.2.11-arch1-1 x86_64 on Btrfs, serving the
-Markdown-authority KB at `/opt/xartifact/x-sage/data/kb/default` through the
-existing container. It contains41 concepts/173 authored edges,15 proposal files
-and5 checkpoints. The local22-concept/94-edge repository is a stale subset;
-19 concepts exist only on the server. It must never be used as the complete
-migration input.
+Readiness is therefore per boundary, not one flag. `system.md` §5 owns the phase
+exit conditions; `kernel-operations.md` owns which record lifecycles actually exist.
 
-A read-only preparation capture contains all73 source files/335915bytes. Remote
-pre/post inventories and every transferred byte matched; this is a backup/input
-snapshot, not the final write-stop activation freeze. No service/source write was
-made. Session evidence and source hashes are recorded in
-`/private/tmp/sage-db-real-cutover-20261119` (inventory6f2d7436 and capture1b645c8d).
-A checked `OsFileSystem::for_root` policy now binds the named x99 kernel/Btrfs context;
-it does not override the conservative backend or create a generic Linux allowlist. The
-qualification harness exercises actual Store operations and process recovery over private
-real files on that device. Device power-loss remains outside the measured evidence.
-A caller-bounded source archive and self-contained native preparation preserve all source
-files. Staged import verification now passes private model and x99 Btrfs rehearsals. Runtime service,
-backup/restore tooling, final source write-freeze and production activation remain incomplete.
+## Prior assessment (superseded, kept for traceability)
 
-## Required sequence
+The 2026-11-20 text read: *"Not ready for activation. Continue kernel, query, service
+and migration implementation."* P1 acceptance then covered a bounded software/storage
+scope, not the business kernel, service or migration tooling. That assessment was
+correct for its date; it is not a description of the current deployment.
 
-| Boundary | Current state | Exit before activation |
+The local registry still names only `kb/default`. A local checkout without
+`knowledge.db` selects Markdown authority (`packages/service/src/authority.ts`),
+which remains the correct behaviour for development fixtures — it says nothing about
+the deployment, whose authority is reported by `GET /api/health`.
+
+## Actual deployment source（2026-11-19 观察，已由激活取代）
+
+This section records what the target looked like *before* migration; keep it for the
+capture identities, do not read it as the current deployment.
+
+The x99 target is Linux7.2.11-arch1-1 x86_64 on Btrfs. At observation it served a
+Markdown-authority KB at `/opt/xartifact/x-sage/data/kb/default` through the legacy
+container: 41 concepts / 173 authored edges, 15 proposal files, 5 checkpoints. The
+local 22-concept/94-edge checkout was then a stale subset with 19 concepts only on the
+server, so it must never be used as the complete migration input.
+
+The read-only preparation capture held all 73 source files / 335915 bytes, with remote
+pre/post inventories and every transferred byte matching. Session evidence and source
+hashes are recorded in `/private/tmp/sage-db-real-cutover-20261119`
+(inventory6f2d7436, capture1b645c8d). A checked `OsFileSystem::for_root` policy binds
+the named x99 kernel/Btrfs context; it does not create a generic Linux allowlist. The
+qualification harness exercises real Store operations and process recovery on that
+device; **device power-loss remains outside the measured evidence**.
+
+Every preparation step listed there — source archive, self-contained native preparation,
+staged import rehearsal on the private model and x99 Btrfs, runtime service,
+backup/restore tooling, write-freeze and activation — is now complete. What is still
+absent is a formal phase acceptance and a compatibility promise for the format.
+
+## Boundary status
+
+The earlier version of this table listed "exit before activation" gates. Activation
+happened; the same boundaries are now stated as what exists and what is still missing.
+
+| Boundary | Live now | Still missing |
 |---|---|---|
-| P1 persistence | Accepted bounded software scope; draft major 0 | Preserve its semantics and real-byte recovery regressions |
-| OS backend | Checked `for_root` for linux/x86_64 kernel7.2.11-arch1-* on actual Btrfs; conservative/global policy remains NotClaimed | Keep the named kernel/mount/device assumptions; qualify exact deployed bytes and container context; no power-loss claim |
-| P2 kernel | KB authorization, budgeted traversal, Claim/existing-Term text and RelationAssert proposals with committed-profile graph validation, auxiliary session/Frontier lifecycle, CAS/retry and atomic decisions | Remaining typed lifecycle, including Term creation/retirement and V7 lifecycle/reference obligations; complete read/write sets and honest conflict outcomes |
-| P3 query | Four-family SnapshotView, verified Rules/graph identity, complete fact queries, unfiltered Requires ordering, authored shortest navigation and authorized borrowed catalog; no service/query transport | Bounded queries, search and historical access with consistent snapshots |
-| P4 service | Credential verifier, generated protocol, eight-command adapter and canonical response assembly exist; running service remains the existing Bun Markdown path | Real Rust server and authenticated, versioned write/read protocol plus REST compatibility, with explicit sage-db engine selection |
-| P5 migration | Archive, full self-contained native preparation and guarded staged executor adopted; private model/Btrfs restart-verification rehearsals pass; no production target activated | Full lossless mapping, frozen source inventory, per-object counts/hash checks, restart verification and controlled activation |
+| P1 persistence | Accepted bounded software scope; format draft major 0; production `CURRENT` at v391 | Preserve semantics and real-byte recovery regressions |
+| OS backend | Checked `for_root` for linux/x86_64 kernel7.2.11-arch1-* on actual Btrfs | No generic Linux allowlist; no power-loss claim |
+| P2 kernel | KB authorization, budgeted traversal, Term creation, existing-Term atom/body, Claim and RelationAssert proposals with committed-profile graph validation, session/Frontier lifecycle, CAS/retry and atomic decisions | **Term retirement** and the remaining typed lifecycles; V7 lifecycle/reference obligations; complete read/write sets |
+| P3 query | Four-family SnapshotView, verified Rules/graph identity, complete fact queries, unfiltered Requires ordering, authored shortest navigation, authorized borrowed catalog | Search, cache, `min_conf`, historical access — none are in `query` today |
+| P4 service | Credential verifier, generated protocol, 10 RPCs, loopback HTTP/1.1 runtime, canonical response assembly — **running in production** | Broader REST surface parity (search/cache stay on the Bun side) |
+| P5 migration | Archive, self-contained native preparation, guarded staged executor, offline backup/restore, **completed production activation** | Formal phase acceptance; a scoped migration path for a future format change |
 | Format promise | Major 0 | Satisfy storage §4.4 including scoped migration tools before claiming major 1 |
 
 `Store::record` is a borrowed typed read, gated on the SAME durable
@@ -63,7 +92,12 @@ actual stored payload, rejects unsupported pinned expected versions, and writes
 Claim/Proposal/outcome atomically. Rejection or a stale baseline is a committed
 Proposal decision with wire result_kind 0; it does not extend the outcome enum.
 Exact retries return the original version/payload before stale-state checks.
-Auxiliary session checkpoints now have explicit WriteAux create/revise and separately Read-authorized full-content access. Their CAS and real Store outcome cover restart/retry. Existing-Term atom/body proposals and Frontier auxiliary lifecycles are now implemented; other record/graph lifecycles remain absent. A hash-only per-KB credential library exists; runtime credential loading/issuance and HTTP service remain absent.
+Auxiliary session checkpoints have explicit WriteAux create/revise and separately
+Read-authorized full-content access; their CAS and real Store outcome cover
+restart/retry. Existing-Term atom/body proposals and Frontier auxiliary lifecycles are
+implemented; **other record/graph lifecycles, notably Term retirement, remain absent**.
+Per-KB credentials are loaded through token files at startup, and the HTTP/1.1 JSON
+runtime is live in production (see `sage-db/README.md`).
 Ordinary commands do not scan other Pending proposals.
 
 The canonical typed-event bridge delegates to the existing family codecs and
@@ -73,7 +107,7 @@ committed damage invalidates normal serving; ceilings, real budget/control,
 filesystem transport and internal defects remain separate.
 
 See [kernel-operations](kernel-operations.md) for the explicit bounded operation
-registry. This is P2 progress, not full P2 acceptance or activation readiness.
+registry. This bounded list is P2 progress, not full P2 acceptance.
 
 ## Activation rules
 
@@ -84,9 +118,11 @@ The destination stays unrouted until import completion and all reconciliation
 checks pass. Freeze writes and recheck source identity before changing routing.
 No dual write or silent fallback to Markdown/SQLite is permitted.
 
-Before new sage-db writes, activation may be cancelled back to the frozen source.
-After new writes, restarting an older source snapshot loses transactions and is
-not rollback; use verified sage-db recovery. No such activation has occurred.
+The activation window described above has closed: new writes have already happened
+(`CURRENT` advances per commit). Restarting an older source snapshot now loses
+transactions and is **not** rollback. Recovery is the verified sage-db path —
+`sage-db-admin backup`/`restore` plus the committed `CURRENT` chain, not the legacy
+Markdown tree.
 
 ## Evidence limits
 
@@ -99,6 +135,13 @@ The staged-import guard is persisted: an unfinished ImportSession prevents new o
 claim/session commands and session reads after restart. An exact prior committed request
 still returns its original result. The guard is not itself an administrative importer or
 authentication implementation. P2/P3/P4/P5 are not declared complete by these components.
+
+## Historical captures (immutable, superseded by activation)
+
+Everything from here down is a dated capture record: source identities, CI counts and the
+conclusions drawn at that moment — including "Markdown41 remains authority" and "no
+activation occurred". They are correct **for their dates only**. The deployment has since
+been activated; see the Decision and Boundary status above for what is true now.
 
 ## Prior bounded capture
 

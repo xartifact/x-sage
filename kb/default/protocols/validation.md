@@ -97,7 +97,7 @@ edges:
 
 ### 第六步：写回结果
 
-1. 如果发现新的矛盾 → `flag-tension` 写入 `frontier.md`
+1. 如果发现新的矛盾 → `propose-edge <A> contradicts <B>` 写入 `proposals/edges/`（对称边，只提一次）
 2. 如果发现 atom 描述不足以区分相似概念 → `refine-atom` 写入 `proposals/atoms/`
 3. 如果发现概念的 confidence 需要调整 → `propose-edge` 写入 `proposals/edges/`（更新 confidence）
 

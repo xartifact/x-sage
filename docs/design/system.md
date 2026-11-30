@@ -1,8 +1,12 @@
 # 系统设计 — 自研知识图数据库 sage-db
 
-> 状态：P0（types/infer/reference）已通过验收；P1（存储）处于 P1-1 契约阶段，
-> 尚无运行时实现。2026-11-16 用户确认采用自研数据库方向。
-> 设计修订不代表磁盘格式已经冻结（format major 0）或运行时已经切换。
+> 状态（2026-11-28）：**生产已激活**。Bun 公开入口提供 REST，知识库权威是同一主机上的
+> Rust sage-db 服务；`/api/health` 报 `authority: "sage-db"`、`mode: "active"`、
+> `databaseReady: true`。激活记录与仍然成立的限制见
+> [`sage-db/README.md`](../../sage-db/README.md) 与 [sage-db-readiness](sage-db-readiness.md)。
+>
+> **磁盘格式仍是 `format major 0`**：没有兼容承诺，升级可能需要离线迁移。
+> 设计修订不等于格式冻结。
 
 sage-db 是 Rust 实现的单节点、带来源追踪的专用知识图数据库。事务日志、记录存储、
 版本快照、恢复和查询执行均由项目实现；运行时与测试 oracle 均不依赖 SQLite。

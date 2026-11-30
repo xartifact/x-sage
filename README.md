@@ -1,7 +1,11 @@
 # x-sage
 
-面向大模型的概念知识库。概念以 Markdown 为唯一真源，服务端读取时计算传递闭包与对称边，
-客户端（CLI、浏览器）通过 REST 使用它。
+面向大模型的概念知识库。概念按 L0–L3 分层，边有形式语义（传递/对称/无环/层次），
+服务端读取时计算传递闭包与对称边，客户端（CLI、浏览器）通过 REST 使用它。
+
+生产的知识库权威是 Rust [`sage-db`](sage-db/README.md)（`authority: "sage-db"`）；
+`kb/` 下的 Markdown 是开发 fixture 与旧库导入输入。判断当前权威只看
+`x-sage status`，不要看文档措辞。
 
 生产：<https://x-sage.ts.xartifact.dev>
 
@@ -29,15 +33,16 @@ curl -fsSL https://raw.githubusercontent.com/xartifact/x-sage/main/scripts/insta
 ```
 
 只依赖 [Bun](https://bun.sh) 与 `curl`。安装器会先把分支/tag 解析成一个明确的 40 位 commit，
-再按该 commit 下载 CLI 与 Skill，所以一次安装内部不会混版。
+再按该 commit 下载 CLI 与**全部**技能，所以一次安装内部不会混版。
 
 ```
-~/.local/bin/x-sage                        wrapper
-~/.local/lib/x-sage/cli/src/*.ts           CLI 源码（index / config / build-info）
-~/.local/lib/x-sage/skills/x-sage-kb/      Skill
-~/.local/lib/x-sage/build-manifest.json    `x-sage --version` 读取的版本身份
-~/.local/lib/x-sage.previous/              上一个安装
-~/.agents/skills/x-sage-kb/SKILL.md        安装后的 Skill
+~/.local/bin/x-sage                                      wrapper（真实文件）
+~/.local/lib/x-sage/current -> versions/<commit>         当前版本（唯一原子切换点）
+~/.local/lib/x-sage/versions/<commit>/cli/src/*.ts        CLI 源码（index / config / build-info）
+~/.local/lib/x-sage/versions/<commit>/skills/<skill>/     Skill（x-sage / x-sage-cli / x-sage-kb）
+~/.local/lib/x-sage/versions/<commit>/build-manifest.json `x-sage --version` 读取的版本身份
+~/.local/lib/x-sage/skill-backups/                       被替换的 Skill 备份
+~/.agents/skills/<skill>/SKILL.md                        安装后的 Skills
 ```
 
 `@x-sage/service` 在客户端只有 `import type`，编译期即被擦除，所以装几个源文件就够，
@@ -50,6 +55,7 @@ curl -fsSL https://raw.githubusercontent.com/xartifact/x-sage/main/scripts/insta
 | `X_SAGE_BASE` | 源地址前缀，默认 GitHub raw；内网镜像用 |
 | `X_SAGE_API` | 解析 commit 用的 API 前缀，默认 GitHub API |
 | `X_SAGE_SKILLS_DIR` | Skill 目录，默认 `$HOME/.agents/skills` |
+| `X_SAGE_SKILL_BACKUPS` | 被替换的 Skill 备份目录，默认 `$HOME/.local/lib/x-sage/skill-backups` |
 
 固定到某个 commit（可复现安装）。变量必须在 `bash` 一侧：`VAR=x curl ... | bash` 只给
 `curl` 赋值，管道右侧的 `bash` 收不到。
@@ -89,7 +95,11 @@ bun -e 'require("node:fs").renameSync(process.argv[1], process.argv[2])' \
 安装中途失败时，脚本自己执行同样的回滚，并恢复原来的 `bin/x-sage` 入口。
 
 Skill 已存在且内容不同（或本身是软链接）时，旧目录被移到
-`~/.agents/skills/x-sage-kb.backup-<UTC 时间>/`，不会静默丢弃你的修改，也不会写穿软链接指向的仓库。
+`~/.local/lib/x-sage/skill-backups/x-sage-kb.backup-<UTC 时间>/`，不会静默丢弃你的修改，
+也不会写穿软链接指向的仓库。
+
+**备份不能留在 skills 目录里**：`~/.agents/skills/` 下任何含 `SKILL.md` 的子目录都会被 agent
+注册成一个技能，`x-sage-kb.backup-*` 会被当成同名技能的又一份，越早的越可能抢到正名。
 
 **配置文件从不被覆盖**：`~/.config/x-sage/config.toml` 存在时安装器原样保留。
 
@@ -160,28 +170,38 @@ x-sage --server http://127.0.0.1:3001 activate decision
 私有 Rust 服务的 `native` 命令需要管理员提供的地址和角色凭据。公网检查点通过 `checkpoint read` 读取。
 [私有 Rust 命令](docs/design/native-cli.md) · [离线旧库归档](docs/design/source-archive-v1.md)
 
-## Skill
+## Skills
 
-`skills/x-sage-kb/SKILL.md` 是 agent 侧的接入说明，**由安装器与 CLI 从同一 commit 安装**，
-所以两者不会各说各话：
+仓库发布三个 agent 技能，**由安装器与 CLI 从同一 commit 安装**，所以三者不会各说各话：
+
+| 技能 | 面向 |
+|---|---|
+| `x-sage-kb` | 概念知识库的语义：分层、置信度、激活协议、写回提案 |
+| `x-sage-cli` | CLI 的机械细节：连接解析、格式协商、退出码、命令分组、常见误用 |
+| `x-sage` | 仓库开发：分层约束、双权威边界、语义不变量、验证门、部署 |
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/xartifact/x-sage/main/scripts/install-cli.sh | bash
 ```
 
-安装器没有 skill-only 模式：它总是同时装 CLI 和 Skill，这正是两者不漂移的原因。
-如果确实只要 Skill，用下面的手工方式——不要单独 `curl` 一份 SKILL.md 覆盖旧目录，
-那会既混版又丢掉你的修改。
+安装器没有 skill-only 模式：它总是同时装 CLI 和**全部**技能，这正是它们不漂移的原因。
+`SKILL_NAMES` 是清单，`scripts/install-cli.test.ts` 会比对 `skills/` 下的实际目录——
+新增技能却忘了加进清单，测试会失败，而不是让它永远到不了使用者的机器。
 
-手工安装（仅在无法运行安装器时）必须自己固定 commit 并先备份已有的 Skill：
+如果确实只要 Skill，用手工方式——不要单独 `curl` 一份 SKILL.md 覆盖旧目录，
+那会既混版又丢掉你的修改。手工安装（仅在无法运行安装器时）必须自己固定 commit 并先备份：
 
 ```bash
 COMMIT=<完整40位commit>
-[ -d ~/.agents/skills/x-sage-kb ] && \
-  mv ~/.agents/skills/x-sage-kb "~/.agents/skills/x-sage-kb.backup-$(date -u +%Y%m%dT%H%M%SZ)"
-mkdir -p ~/.agents/skills/x-sage-kb
-curl -fsSL "https://raw.githubusercontent.com/xartifact/x-sage/$COMMIT/skills/x-sage-kb/SKILL.md" \
-  -o ~/.agents/skills/x-sage-kb/SKILL.md
+BACKUPS="$HOME/.local/lib/x-sage/skill-backups"
+mkdir -p "$BACKUPS"
+for skill in x-sage-kb x-sage-cli x-sage; do
+  [ -d ~/.agents/skills/$skill ] && \
+    mv ~/.agents/skills/$skill "$BACKUPS/$skill.backup-$(date -u +%Y%m%dT%H%M%SZ)"
+  mkdir -p ~/.agents/skills/$skill
+  curl -fsSL "https://raw.githubusercontent.com/xartifact/x-sage/$COMMIT/skills/$skill/SKILL.md" \
+    -o ~/.agents/skills/$skill/SKILL.md
+done
 ```
 
 ## 文档

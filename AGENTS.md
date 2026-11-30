@@ -24,7 +24,7 @@ x-sage/
 │   ├── cli/       # REST 客户端：只发 HTTP 请求，不读 KB
 │   ├── server/    # HTTP 适配器：鉴权/压缩/上限 + 静态托管（生产单端口）
 │   └── viz/       # SPA：只从 /api/viz 取数
-├── kb/<kb-id>/    # 知识库数据（概念 markdown 是唯一真源）
+├── kb/<kb-id>/    # 开发 fixture 与旧库导入输入（生产权威是 sage-db）
 └── docs/          # 设计文档
 ```
 
@@ -38,7 +38,7 @@ x-sage/
 ```bash
 bun run ci          # typecheck + 契约测试 + 全部测试 + KB 校验
 bun run typecheck   # 5 个包
-bun test            # 114 个测试，约 0.6s
+bun test            # 430 个测试，约 8s
 
 # 交互式使用需要先起服务（CLI 是纯客户端，没有本地模式）
 bun run server &
@@ -50,6 +50,19 @@ x-sage --server http://127.0.0.1:3001 validate --graph
 写保护）、`apps/cli`（退出码、stdout，以及远程/本地逐字节一致）、
 `scripts/`（CI 与镜像契约）。**改动语义层前先跑 `bun test`** —— 它保护的是
 `contradicts` 对称性、`depends-on` 传递闭包、入向查询这几条容易被无意破坏的规则。
+
+## Skills
+
+`skills/` 下三个技能是 agent 侧的权威说明，随安装器与 CLI 从同一 commit 发布
+（`SKILL_NAMES` 是清单，`scripts/` 的契约测试比对实际目录）：
+
+| 技能 | 面向 |
+|---|---|
+| `skills/x-sage-kb/` | 概念库语义：分层、置信度、激活协议、写回提案 |
+| `skills/x-sage-cli/` | CLI 机械细节：连接解析、格式协商、退出码、命令分组 |
+| `skills/x-sage/` | 本仓库开发：分层约束、双权威边界、语义不变量、验证门、部署 |
+
+改命令、改语义、改部署时同步对应技能，否则使用者拿到的是过期说明。
 
 ## 知识库结构
 
@@ -179,7 +192,7 @@ AI 可执行的写回操作：
 | `propose-edge` | 发现未记录的概念关联 | `proposals/edges/` |
 | `refine-atom` | atom 描述不足以区分相似概念 | `proposals/atoms/` |
 | `refine-body` | 正文结论已被纠正，需整段改写 | `proposals/bodies/` |
-| `flag-tension` | 发现未记录的矛盾 | `frontier.md` |
+| `propose-edge <from> contradicts <to>` | 发现未记录的矛盾 | 待审关系提案 |
 | `create-checkpoint` | 会话结束时固化推理进度 | `checkpoints/` |
 
 ---

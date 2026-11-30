@@ -6,21 +6,51 @@ x-sage 的自研知识图数据库（Rust）。设计契约见
 
 ## 当前状态
 
+**生产已激活（2026-11-27）。** x-sage 的公网入口由 Bun 容器提供，其知识库权威是
+运行在同一台主机上的 sage-db 服务；Markdown 只剩开发用 fixture 与旧库导入输入。
+
+```bash
+x-sage status
+# {"ok":true,"authority":"sage-db","mode":"active","databaseReady":true,...}
+```
+
 | 范围 | 状态 |
 |---|---|
 | P0 共享类型、优化求值器、独立参考求值器 | 已实现并验收 |
-| P1 格式、提交、完整回放、历史读取、故障/进程恢复 harness | 约定软件范围已验收；格式仍为 draft major 0 |
-| P2 业务内核 | 迭代中：Claim/现有 Term 文本及 RelationAssert 提案、规范图校验与原子审阅、SessionCheckpoint/Frontier CAS 生命周期、当前正文读取及全类型物理扫描 |
-| P2 完整写入生命周期与原子审阅 | 未完成 |
-| P3 查询 | SnapshotView、完整事实查询、Requires 前置顺序、作者断言最短导航与授权 catalog 已实现；传输、搜索和缓存未完成 |
-| P4 服务 | 凭证验证、类型协议、八条命令适配和响应组装已实现；Rust HTTP/RPC 服务未完成 |
-| P5 迁移切换 | 归档、原生准备与暂存执行器已实现；私有模型/Btrfs 导入与重启验证通过；正式停写、恢复工具和生产切换未完成 |
+| P1 格式、提交、完整回放、历史读取、故障/进程恢复 harness | 已验收；**格式仍是 draft major 0**（不承诺兼容） |
+| P2 业务内核 | Term 创建、现有 Term 正文/atom、RelationAssert 提案与原子审阅、Claim、SessionCheckpoint/Frontier CAS 生命周期已实现；**Term 退役尚未实现** |
+| P3 查询 | SnapshotView、完整事实查询、Requires 前置顺序、作者断言最短导航、授权 catalog 已实现；`query` crate 无搜索/缓存，REST 搜索由 Bun 侧基于 manifest 投影提供 |
+| P4 服务 | 凭证验证、10 个 RPC、loopback HTTP/1.1 JSON 运行时已实现**并在生产运行** |
+| P5 迁移切换 | 归档、原生准备、受守卫的暂存导入、离线 backup/restore 原语已实现；**生产已完成切换**（见下） |
 
-**尚不能接管真实知识库。** 当前应用仍使用 Markdown / SQLite 服务路径，
-尚无可用的 sage-db 服务或完整运维 CLI。已具备针对 x99 指定内核/Btrfs 的
-checked `for_root` 平台策略和真实 Store/进程测试；它不构成通用 Linux 或设备掉电保证。
-模型故障恢复与真实进程 SIGKILL 测试不构成设备掉电持久性证明。
-不得通过覆盖 capability 绕过该限制。
+### 生产激活记录（只读核对，2026-11-28）
+
+| 项 | 值 |
+|---|---|
+| 容器 | `x-sage-native-production-bun-1`，启动于 2026-11-27T03:04:52Z |
+| 镜像 | `x-sage-bun-release:active`（`sha256:8fce8a1493d7…`） |
+| 版本三元组 | `0.1.0` / commit `5d813a8` / ref `main`（由 `X_SAGE_DB_EXPECTED_BUN_COMMIT` 钉住） |
+| 权威库 | `native/`，`CURRENT` → `v000391-63a8afa6…sgm`；391 manifests / 391 transactions / 793 blobs（4.2 MB） |
+| 进程 | `sage-db-server`，127.0.0.1:3901（私有），Bun 公开端 :3001 |
+| 切换凭据 | `cutover.phase = ACTIVE_VERIFIED` |
+
+**仍然成立的限制**（不要因为已激活就当作消失）：
+
+- **格式未冻结**：`format major 0`，`crates/format/src/lib.rs` 明确「nothing here is a
+  compatibility promise」。升级可能需要离线迁移，不能假设原地兼容。
+- **单节点、单提交者**：不支持多进程共同写库、跨 KB 事务、HA 或在线副本。
+- **持久性边界**：只承诺 durable ACK；平台掉电、介质损坏依赖独立备份，不在 fsync 保证内。
+  模型故障恢复与真实进程 SIGKILL 测试不构成设备掉电持久性证明。
+  不得通过覆盖 capability 绕过该限制。
+- **Term 退役未实现**：`TermRetired` 事件已在格式层登记，但 kernel 没有对应命令；
+  退役及其入/出断言撤回的原子性仍是缺口。
+- **搜索不在 sage-db**：`crates/query` 没有 BM25/缓存；REST 的 `search` 由 Bun 读
+  manifest 投影后匹配。要改搜索行为，改 `packages/core/src/manifest/search.ts`，
+  不要找 Rust 侧。
+- **写路径分两类**：`concept create` 走 `CommitCommand`/`CommitDirectConcept` 直接建 Term 与断言；
+  atom / 正文 / 关系改动必须先提提案，由 review 凭据批准后在同一事务里落盘。
+  私有 RPC 需要管理员给的地址与该地址的角色凭据；公网 REST 不暴露这些方法。
+
 
 ## Workspace
 
@@ -29,24 +59,24 @@ checked `for_root` 平台策略和真实 Store/进程测试；它不构成通用
 - `reference`：独立参考求值器，仅依赖 types。
 - `format`：显式字节编解码、记录、摘要与格式上限。
 - `store`：文件 seam、共享资源账本、原子发布、回放、历史读取及单一带标记视图。
-- `kernel`：业务准入、文本与 RelationAssert 提案写入，依赖 types / store / infer。
-  `submit_claim_edit` 持久保存 pending 提案；`review_claim_edit` 从实际 payload
-  推导依赖，把内容与提案最终状态、幂等 outcome 放进同一事务。
-  RelationAssert 审阅使用已提交规则校验完整候选图，并原子写入断言、提案和 outcome。
-  Term 创建/退役及其他记录生命周期尚未完成；规范 V7 生命周期约束仍由 kernel 负责，
+- `kernel`：业务准入、Term 创建、现有 Term 正文/atom、RelationAssert 与 Claim 提案写入，
+  依赖 types / store / infer。`submit_claim_edit` 持久保存 pending 提案；
+  `review_claim_edit` 从实际 payload 推导依赖，把内容与提案最终状态、幂等 outcome
+  放进同一事务。RelationAssert 审阅使用已提交规则校验完整候选图，并原子写入断言、
+  提案和 outcome。**Term 退役尚未实现**；规范 V7 生命周期约束仍由 kernel 负责，
   infer 的 V1–V6 图校验不替代 V7。
 - `query`：完整事实求值、有证据的点查询、Requires 顺序与作者断言导航，生产仅依赖 types / infer。
+  无搜索、无缓存、无 `min_conf` 过滤——那些在 `query` 里是缺口，不是省略。
 - `protocol`：单一 proto 权威生成 Rust/TS DTO，使用 canonical SharedLedger 做语法准入。
-- `server`：凭证、八条业务命令适配与规范响应组装；尚无运行时监听器。
-- `migrate`：全量原生准备、自包含源包与受验证令牌保护的暂存执行器；生产切换驱动仍未完成。
+- `server`：凭证、10 个 RPC 适配、规范响应组装与 loopback HTTP/1.1 JSON 监听器；**生产在跑它**。
+- `migrate`：全量原生准备、自包含源包、受验证令牌保护的暂存执行器与 `sage-db-admin`
+  （archive/plan/import/backup/restore）。
 - `store-tests`：独立模型、故障 oracle 与真实公开 API 的集成测试，永不被生产依赖。
 
-只读 `assess_approval` 仍仅是基线评估，不能替代完整写入。当前 Claim 文本写入
-已执行幂等优先、实际 payload 依赖推导和原子决策；它不修改图结构，也不代表
-完整 P2 已验收。操作字节与范围见
-[`kernel-operations.md`](../docs/design/kernel-operations.md)。
-各阶段的身份与证据边界见
-[`sage-db-baseline.md`](../docs/design/sage-db-baseline.md)。
+只读 `assess_approval` 仍是基线评估，不能替代完整写入。Claim 文本写入已执行幂等优先、
+实际 payload 依赖推导和原子决策；它不修改图结构。哪些记录生命周期已实现、哪些仍是缺口，
+见 [`kernel-operations.md`](../docs/design/kernel-operations.md)。
+各阶段的历史身份与证据边界见 [`sage-db-baseline.md`](../docs/design/sage-db-baseline.md)。
 
 ## 验证
 
@@ -61,13 +91,15 @@ cargo test --workspace --locked
 根目录 `scripts/ci.sh` 包含这些质量门、工具链校验与 crate 依赖方向检查，
 以及当前 TypeScript 应用和 CI 契约的回归。`cargo tree` 失败会使依赖门失败。
 
+## 历史记录（不可变证据，非当前状态）
 
-The current P2 auxiliary slice also provides SessionCheckpoint create/revise/read:
+以下各节是当时的 capture 记录：标识、CI 计数与「尚未激活」的结论都只对该时刻成立。
+它们保留原始字节以便追溯，**不要用其中的「尚未完成」判断今天**——当前状态与限制见本文开头的
+「当前状态」。
+
+The 2026-11-20 P2 auxiliary slice provided SessionCheckpoint create/revise/read:
 WriteAux and Read are separate capabilities, updates use exact object revisions,
 content is hash-verified behind a retained owner, and retries retain original outcomes.
-A budgeted identified-record visitor supports later graph/query assembly. These APIs
-are not a complete query/server/migration implementation or permission to activate an
-incomplete import; see the real41-source warning in the readiness document.
 
 Prior bounded adoption:581 source files, capture `final-bounded-text-frontier-20261119T191342Z`
 (MANIFEST b6fe81bd; evidence ec203ed9/141). Local exact CI Rust1394/0 across95 summaries,

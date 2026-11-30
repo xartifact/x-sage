@@ -87,23 +87,24 @@ curl 'localhost:3001/api/viz'                    # 可视化完整载荷
 
 ## 工具：改完必须重建与校验
 
-概念文件是唯一真源，`MANIFEST.md` 和 `graph.json` 都是生成物：
+权威是服务端报告的存储（生产为 `authority: "sage-db"`）；`MANIFEST.md` 与 `graph.json`
+都是从它生成的投影。先 `x-sage status` 确认权威，再决定要不要重建：
 
 ```bash
-x-sage --server <url> graph generate     # 概念文件 → graph.json
-x-sage --server <url> manifest --write   # 概念文件 → MANIFEST.md
-x-sage --server <url> validate --graph   # 文件 schema + 图完整性 + graph.json 是否过期
+x-sage --server <url> graph generate     # 权威存储 → graph.json 投影
+x-sage --server <url> manifest --write   # 权威存储 → MANIFEST.md 投影
+x-sage --server <url> validate --graph   # schema + 图完整性 + 投影是否过期
 # 等价于（幂等写入用 PUT）：
 #   PUT /api/graph      PUT /api/manifest      GET /api/validate?graph=true
 ```
 
-`validate --graph` 会在 `graph.json` 与概念文件不一致时报 `stale-graph`。
-提交前跑它，不要靠肉眼确认。
+`validate --graph` 会在投影与权威存储不一致时报 `stale-graph`。提交前跑它，不要靠肉眼确认。
 
-> 注意：`proposals merge` **不会**自动重建 `graph.json`，合并后必须手动 `graph generate`。
+> 注意：`proposals merge` **不会**自动重建投影，合并后按需 `graph generate` / `manifest --write`。
 
-> 服务端位置：仓库里没有常驻服务。要在本地跑一遍校验，用 `bun run ci`（它直接在进程内
-> 调用同一个 dispatcher）；要交互式使用，先 `bun run server` 再让客户端连上。
+> 服务端位置：本仓库不含常驻服务。要在本地跑一遍校验，用 `bun run ci`（它直接在进程内
+> 调用同一个 dispatcher）；要交互式使用，先 `bun run server`（Markdown 本地模式，
+> 报 `authority: "markdown"`）再让客户端连上。
 
 ---
 
@@ -267,17 +268,22 @@ status: pending
 {为什么新描述更好——区分了什么、消除了什么歧义}
 ```
 
-### `flag-tension`：发现未记录的矛盾
+### 发现未记录的矛盾：用 `contradicts` 关系提案
 
-**写入位置**：追加到 `frontier.md` 的"概念内张力"表格
+**没有 `flag-tension` 这个命令**，也没有对应的 REST 端点或写回目录。张力在数据模型里就是一条
+边，所以发现矛盾就是提交关系提案：
 
+```bash
+x-sage propose-edge <from> contradicts <to> \
+  --confidence hypothetical --reason "为什么这两者在同一语境下互斥"
 ```
-| {张力描述} | {涉及概念} | 开放 | {说明} |
-```
 
-> **不要用 `x-sage frontier add`。** 它解析表格后只回写 4 列，
-> 会抹掉 `frontier.md` 里"概念内张力"和"L2→L3 待展开方向"两整节（实测 29 行表格剩 6 行）。
-> 用 `edit` 在对应表格末尾追加一行。
+写入位置：待审关系提案（`proposals/edges/`）。`contradicts` 是对称关系，服务端会补反向边，
+只需提一次。审阅者 merge 后它才进入图。
+
+`frontier.md` 的"未决概念"表用于**尚未想清楚的概念**，不是矛盾的归档处：
+`x-sage frontier add <concept> --source ... --reason ...` 只往那张表追加一行，
+其余章节由服务维护者处理。不要手工编辑 `frontier.md`。
 
 ### `create-checkpoint`：会话结束固化进度
 

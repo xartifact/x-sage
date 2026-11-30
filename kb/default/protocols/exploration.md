@@ -81,7 +81,7 @@ edges:
 如果探索中发现新的概念关联或张力：
 
 1. `propose-edge`：向 `proposals/edges/` 写入新边提案
-2. `flag-tension`：向 `frontier.md` 添加新发现的张力
+2. 发现张力 → 用 `propose-edge <A> contradicts <B>`（`contradicts` 是对称边，只需提一次）
 
 ## 加载优先级
 
