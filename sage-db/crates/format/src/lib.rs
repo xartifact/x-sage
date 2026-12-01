@@ -39,6 +39,7 @@ pub mod result;
 pub mod rules;
 pub mod rules_read;
 pub mod state;
+pub mod state_merkle;
 pub mod structural;
 pub mod term;
 pub mod transaction;

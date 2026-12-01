@@ -43,6 +43,16 @@ pub enum Domain {
     Result,
     /// The retrieval projection.
     Search,
+    /// One leaf of the state Merkle tree.
+    ///
+    /// Internal to the tree: a leaf digest is never a record identity and must not be published
+    /// as one. It is a registered domain anyway, because an unregistered domain is exactly the
+    /// "same bytes, different meaning" collision the prefix exists to prevent.
+    StateLeaf,
+    /// One internal node of the state Merkle tree.
+    StateNode,
+    /// The state Merkle root, over the leaf count and every level.
+    StateRoot,
 }
 
 impl Domain {
@@ -72,6 +82,9 @@ impl Domain {
             Self::Request => "request",
             Self::Result => "result",
             Self::Search => "search",
+            Self::StateLeaf => "state-leaf",
+            Self::StateNode => "state-node",
+            Self::StateRoot => "state-root",
         }
     }
 }
