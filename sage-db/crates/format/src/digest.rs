@@ -51,8 +51,10 @@ pub enum Domain {
     StateLeaf,
     /// One internal node of the state Merkle tree.
     StateNode,
-    /// The state Merkle root, over the leaf count and every level.
+    /// The state Merkle root, over the leaf count and depth.
     StateRoot,
+    /// The slot a record occupies in the state Merkle tree, derived from `(kind, key)`.
+    StateSlot,
 }
 
 impl Domain {
@@ -85,6 +87,7 @@ impl Domain {
             Self::StateLeaf => "state-leaf",
             Self::StateNode => "state-node",
             Self::StateRoot => "state-root",
+            Self::StateSlot => "state-slot",
         }
     }
 }
