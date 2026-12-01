@@ -301,7 +301,16 @@ pub struct StateFold {
     /// Commit order, append-only.
     rules: Vec<(u64, u16, [u8; 32])>,
     kb_uuid: Option<KbUuid>,
-    /// The reservation covering this container's own table arrays and its owned index/outcome/import buffers.
+    /// Incremental root over the current record set.
+    ///
+    /// Maintained on every record insertion so a commit can publish a root without rehashing the
+    /// whole set. `Some` only once a record exists: an empty fold has no root to maintain, and
+    /// `None` keeps the "never materialised" state distinct from "materialised empty".
+    ///
+    /// The tree is rebuilt from the current records at construction points that already hold them
+    /// (replay, checkpoint restore); incremental maintenance covers the commit path, which is the
+    /// one that repeats.
+    state_root: Option<sage_db_format::state_merkle::StateMerkle>,
     ///
     /// Per-record `SharedRecord` tokens cover record bodies and their owner blocks; they do NOT cover the seven `Vec`
     /// headers, the natural/index keys, or the outcome/import rows. Without this, a committed fold keeps serving that data
@@ -1151,6 +1160,23 @@ impl StateFold {
         IdSpace::ALL
             .into_iter()
             .filter_map(|space| self.high_water[space as usize].map(|hwm| (space, hwm)))
+    }
+
+    /// Install a root maintained elsewhere, when the caller already holds the matching record set.
+    ///
+    /// The commit path computes the record set for its digest anyway, so handing that set's root
+    /// to the surviving fold keeps the tree and the records from being built twice.
+    pub fn set_state_root(&mut self, tree: sage_db_format::state_merkle::StateMerkle) {
+        self.state_root = Some(tree);
+    }
+
+    /// The incremental state root, when the fold has been materialised.
+    ///
+    /// `None` means "no root has been built", never "empty root": an empty tree has its own
+    /// published value and must not be confused with absence.
+    #[must_use]
+    pub const fn state_root(&self) -> Option<&sage_db_format::state_merkle::StateMerkle> {
+        self.state_root.as_ref()
     }
 
     /// The `(version, profile, digest)` triples recorded per version, in commit order.

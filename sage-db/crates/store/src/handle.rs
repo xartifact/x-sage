@@ -1177,6 +1177,16 @@ impl<F: FileSystem> Store<F> {
         self.kb_uuid
     }
 
+    /// The incremental root this handle currently maintains, if any.
+    ///
+    /// Diagnostic, not authoritative: the manifest publishes `state_digest`, and this root is a
+    /// different value over the same set. It is exposed so a caller can verify the maintained tree
+    /// against an independently built one without reaching into the fold.
+    #[must_use]
+    pub fn maintained_state_root(&self) -> Option<[u8; 32]> {
+        self.fold.state_root().map(|tree| tree.root())
+    }
+
     /// The canonical state entries this handle retained, for inspection and digest recomputation.
     pub fn retained_entries(&self) -> impl Iterator<Item = &StateEntry> {
         // The CURRENT set: one entry per key. A `flat_map` over history would expose BOTH the old and the new
@@ -1697,6 +1707,28 @@ impl<F: FileSystem> Store<F> {
                 Err(at) => by_key.insert(at, copy),
             }
         }
+        // The incremental root is maintained over the SAME entries the digest covers, so it is
+        // built here, once per commit, from the set that is already materialised. Keeping it next
+        // to the digest is what stops the two definitions drifting.
+        let mut state_tree = match self.fold.state_root() {
+            // An existing root is reused: only the entries this candidate touched move.
+            Some(previous) => previous.clone(),
+            None => sage_db_format::state_merkle::StateMerkle::empty(),
+        };
+        for entry in &new_entries {
+            if let Err(error) = state_tree.insert(entry.clone(), ledger) {
+                return Err(match error {
+                    sage_db_format::state_merkle::MerkleError::Budget(error) => {
+                        CommitRefusal::Refused(sage_db_types::framing::Refusal::Budget(error))
+                    }
+                    sage_db_format::state_merkle::MerkleError::Stopped(stop) => {
+                        CommitRefusal::Refused(sage_db_types::framing::Refusal::Stopped(stop))
+                    }
+                    sage_db_format::state_merkle::MerkleError::TooLarge => CommitRefusal::Encode,
+                });
+            }
+        }
+
         let set = match RecordSet::from_sorted(by_key, ledger) {
             Ok(set) => set,
             // Preserve the ACTUAL rejection class. `Err(_) => Encode` told the caller to fix its bytes when a budget
@@ -1800,6 +1832,11 @@ impl<F: FileSystem> Store<F> {
             // Fixed-size binding (profile + two 32-byte arrays): no heap, so this is not an owning clone.
             rules: parts.rules.clone(),
         };
+        // The surviving fold carries the root its own record set now has, so the next commit
+        // starts from it instead of rebuilding. Assigned before the return so a refusal while
+        // maintaining the tree aborts the commit here, with nothing published.
+        let mut next_fold = next_fold;
+        next_fold.set_state_root(state_tree);
         Ok((facts, next_fold, set, tx_image))
     }
 
