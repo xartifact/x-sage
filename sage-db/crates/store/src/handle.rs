@@ -457,6 +457,25 @@ impl<F: FileSystem> Store<F> {
             _manifest_retained: retained,
             manifest_sha256: tip.manifest_sha256,
         };
+        // Materialise the Merkle tree from the replayed set now, so the next commit can update it
+        // incrementally instead of rebuilding. Without this every process restart costs a full
+        // build on its first commit, which is the same 76 ms the incremental path removes.
+        let tree = match sage_db_format::state_merkle::StateMerkle::build(&current_set, ledger) {
+            Ok(tree) => tree,
+            Err(error) => {
+                return Err(match error {
+                    sage_db_format::state_merkle::MerkleError::Budget(error) => {
+                        OpenRefusal::Refused(sage_db_types::framing::Refusal::Budget(error))
+                    }
+                    sage_db_format::state_merkle::MerkleError::Stopped(stop) => {
+                        OpenRefusal::Refused(sage_db_types::framing::Refusal::Stopped(stop))
+                    }
+                    sage_db_format::state_merkle::MerkleError::TooLarge => {
+                        OpenRefusal::ExtentOverflow
+                    }
+                });
+            }
+        };
         let pin =
             crate::pin::prepare(ledger, snapshot, current_set).map_err(crate::open::pin_failure)?;
         match fold.adopt_container(ledger) {
@@ -473,6 +492,7 @@ impl<F: FileSystem> Store<F> {
         self.head = Some(observed.current.version);
         self.last_committed = Some(previous);
         self.fold = fold;
+        self.fold.set_state_root(tree);
         self.history_frames = history_frames;
         self.pin = Some(pin);
         self.current_view = Some(view);
