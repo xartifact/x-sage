@@ -512,6 +512,9 @@ fn corrupt_old_state_claim(healthy: &mut Healthy) {
         rules_profile: old.header.rules_profile,
         rules_digest: old.header.rules_digest,
         state_digest: forged_state,
+        // This test forges `state_digest` only; carrying the source's root through keeps the
+        // forgery the single difference under test.
+        state_root: old.header.state_root,
         graph_digest: old.header.graph_digest,
         chain_digest: old.header.chain_digest,
         bookkeeping_digest: old.header.bookkeeping_digest,
@@ -569,6 +572,7 @@ fn reencode_successor_and_current(healthy: &mut Healthy) {
         rules_profile: new.header.rules_profile,
         rules_digest: new.header.rules_digest,
         state_digest: new.header.state_digest,
+        state_root: new.header.state_root,
         graph_digest: new.header.graph_digest,
         chain_digest: new.header.chain_digest,
         bookkeeping_digest: new.header.bookkeeping_digest,

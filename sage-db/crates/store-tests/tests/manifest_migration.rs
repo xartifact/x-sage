@@ -7,10 +7,12 @@
 #[path = "support/shared_fs.rs"]
 mod shared_fs;
 
+use sage_db_store::fs::FileSystem;
 use sage_db_store::init::bootstrap;
 use sage_db_store::lease::AttemptLedger;
 use sage_db_store::migrate::{
-    Predecessor, VersionRewrite, rewrite_manifest, state_root_of,
+    Predecessor, VersionRewrite, publish_into_new_root, rewrite_chain, rewrite_manifest,
+    state_root_of,
 };
 use sage_db_store::open::open_existing;
 use sage_db_store_tests::model::fs_model::{ModelCapabilities, ModelFileSystem};
@@ -203,5 +205,154 @@ fn a_rewritten_chain_still_opens_and_serves_the_same_records() {
             );
         }
         Err(other) => panic!("the rewrite of a legal manifest must succeed: {other:?}"),
+    }
+}
+
+/// The migration must produce a chain a reader accepts, and the same records.
+///
+/// This is the only acceptance test that matters: a rewritten chain that cannot open has turned a
+/// working KB into an unopenable one, and no amount of per-manifest unit testing would catch it.
+#[test]
+fn a_rewritten_chain_is_accepted_by_the_reader() {
+    let fs = SharedFs::new(ModelFileSystem::new(ModelCapabilities::full()));
+    let path = build_kb(&fs);
+
+    // Baseline records through the ordinary path.
+    let mut l = ledger();
+    let opened = match open_existing(
+        fs.clone(),
+        &path,
+        Some(KbUuid::from_bytes(UUID)),
+        &Limits::V1,
+        &mut l,
+    ) {
+        Ok(opened) => opened,
+        Err(refusal) => panic!("baseline open: {refusal:?}"),
+    };
+    let baseline: Vec<StateEntry> = opened.store().retained_entries().cloned().collect();
+    let head = opened.store().head().expect("a committed head");
+    drop(opened);
+
+    let root = fs.open_root(&path).expect("root");
+    let mut l = ledger();
+    let outcome = match rewrite_chain(&fs, &root, &Limits::V1, &mut l) {
+        Ok(outcome) => outcome,
+        Err(error) => panic!("the chain must rewrite: {error:?}"),
+    };
+
+    assert_eq!(outcome.version, head, "every version is rewritten");
+    assert_eq!(
+        outcome.manifests.len() as u64,
+        head,
+        "one manifest per version, no gaps"
+    );
+    assert!(!outcome.current.is_empty(), "CURRENT is produced");
+    assert!(outcome.tip_sha256().is_some(), "the tip has a file hash");
+
+    // Names must be unique and correctly shaped, or publication would collide or be rejected.
+    let mut names: Vec<&String> = outcome.manifests.iter().map(|(name, _)| name).collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(
+        names.len(),
+        outcome.manifests.len(),
+        "manifest names must be unique"
+    );
+
+    // The records the rewritten chain describes are the source's records: the migration re-signs,
+    // it does not re-derive content.
+    let mut l = ledger();
+    let rewritten_root = state_root_of(&baseline, &mut l).expect("root of the served set");
+    let tip_image = &outcome.manifests.last().expect("a tip").1;
+    let tip_header = match sage_db_format::manifest::read_manifest(
+        tip_image,
+        &Limits::V1,
+        &mut l,
+    ) {
+        sage_db_types::framing::FormatOutcome::Ok(summary) => summary.header,
+        other => panic!("the rewritten tip must decode: {other:?}"),
+    };
+    assert_eq!(
+        tip_header.state_root,
+        Some(rewritten_root),
+        "the tip publishes the served set's Merkle root in its own field"
+    );
+    assert_ne!(
+        tip_header.state_digest, rewritten_root,
+        "the sequential digest stays a different value: both are verified, so they must not be copies"
+    );
+}
+
+/// The whole operation, end to end: rewrite, publish into a fresh root, and open it.
+///
+/// A migration that produces a chain no reader accepts has destroyed the KB. This is the test
+/// that distinguishes "the encoder accepted every manifest" from "the store opens the result", and
+/// only the second one is the acceptance criterion.
+#[test]
+fn a_migrated_root_opens_and_serves_the_source_records() {
+    let fs = SharedFs::new(ModelFileSystem::new(ModelCapabilities::full()));
+    let path = build_kb(&fs);
+
+    // What the source serves.
+    let mut l = ledger();
+    let opened = match open_existing(
+        fs.clone(),
+        &path,
+        Some(KbUuid::from_bytes(UUID)),
+        &Limits::V1,
+        &mut l,
+    ) {
+        Ok(opened) => opened,
+        Err(refusal) => panic!("baseline open: {refusal:?}"),
+    };
+    let baseline: Vec<StateEntry> = opened.store().retained_entries().cloned().collect();
+    let source_head = opened.store().head();
+    drop(opened);
+
+    // Rewrite and publish into a fresh root.
+    let root = fs.open_root(&path).expect("root");
+    let mut l = ledger();
+    let outcome = match rewrite_chain(&fs, &root, &Limits::V1, &mut l) {
+        Ok(outcome) => outcome,
+        Err(error) => panic!("the chain must rewrite: {error:?}"),
+    };
+    let migrated_path = std::path::Path::new("/kb-migrated");
+    let mut l = ledger();
+    match publish_into_new_root(&fs, migrated_path, &outcome, &mut l) {
+        Ok(()) => {}
+        Err(error) => panic!("publication must succeed: {error:?}"),
+    }
+
+    // The migrated root must open through the ordinary reader.
+    let mut l = ledger();
+    let migrated = match open_existing(
+        fs.clone(),
+        migrated_path,
+        Some(KbUuid::from_bytes(UUID)),
+        &Limits::V1,
+        &mut l,
+    ) {
+        Ok(opened) => opened,
+        Err(refusal) => panic!("the migrated root must open: {refusal:?}"),
+    };
+    assert_eq!(
+        migrated.store().head(),
+        source_head,
+        "the migrated root names the same head version"
+    );
+    let after: Vec<StateEntry> = migrated.store().retained_entries().cloned().collect();
+    assert_eq!(
+        after.len(),
+        baseline.len(),
+        "the migrated root serves the same number of records"
+    );
+    for (migrated_entry, source_entry) in after.iter().zip(baseline.iter()) {
+        assert_eq!(migrated_entry.kind, source_entry.kind);
+        assert_eq!(migrated_entry.key, source_entry.key);
+        assert_eq!(migrated_entry.revision, source_entry.revision);
+        assert_eq!(
+            migrated_entry.body, source_entry.body,
+            "record bodies are untouched by a re-signing migration"
+        );
     }
 }

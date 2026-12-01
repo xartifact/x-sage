@@ -504,7 +504,7 @@ impl<F: FileSystem> Store<F> {
             let observed =
                 crate::open::observe_root(&self.fs, &self.root, &self.families, limits, ledger)?;
             self.check_observed_identity(&observed)?;
-            replay_into_fold(&self.fs, &self.families, &observed.chain, None, limits, ledger)?;
+            replay_into_fold(&self.fs, &self.families, &observed.chain, None, None, limits, ledger)?;
             Ok(())
         })();
         if let Err(error) = &result {
@@ -572,7 +572,7 @@ impl<F: FileSystem> Store<F> {
                 crate::open::observe_root(&self.fs, &self.root, &self.families, limits, ledger)?;
             self.check_observed_identity(&observed)?;
             let (fold, current_set, history_frames) =
-                replay_into_fold(&self.fs, &self.families, &observed.chain, None, limits, ledger)?;
+                replay_into_fold(&self.fs, &self.families, &observed.chain, None, None, limits, ledger)?;
             observed.referenced_blobs = committed_blob_union(&fold, ledger)?;
             self.publish_materialized(fold, current_set, &observed, history_frames, ledger)?;
             Ok::<_, OpenRefusal>(observed)
@@ -1710,25 +1710,6 @@ impl<F: FileSystem> Store<F> {
         // The incremental root is maintained over the SAME entries the digest covers, so it is
         // built here, once per commit, from the set that is already materialised. Keeping it next
         // to the digest is what stops the two definitions drifting.
-        let mut state_tree = match self.fold.state_root() {
-            // An existing root is reused: only the entries this candidate touched move.
-            Some(previous) => previous.clone(),
-            None => sage_db_format::state_merkle::StateMerkle::empty(),
-        };
-        for entry in &new_entries {
-            if let Err(error) = state_tree.insert(entry.clone(), ledger) {
-                return Err(match error {
-                    sage_db_format::state_merkle::MerkleError::Budget(error) => {
-                        CommitRefusal::Refused(sage_db_types::framing::Refusal::Budget(error))
-                    }
-                    sage_db_format::state_merkle::MerkleError::Stopped(stop) => {
-                        CommitRefusal::Refused(sage_db_types::framing::Refusal::Stopped(stop))
-                    }
-                    sage_db_format::state_merkle::MerkleError::TooLarge => CommitRefusal::Encode,
-                });
-            }
-        }
-
         let set = match RecordSet::from_sorted(by_key, ledger) {
             Ok(set) => set,
             // Preserve the ACTUAL rejection class. `Err(_) => Encode` told the caller to fix its bytes when a budget
@@ -1748,6 +1729,25 @@ impl<F: FileSystem> Store<F> {
                 return Err(CommitRefusal::Encode);
             }
         };
+
+        // The root is built from the SAME set the sequential digest covers. Maintaining it
+        // incrementally from `new_entries` alone would be cheaper but wrong: a reopen recomputes
+        // the root over the whole set, and the two would disagree on the first unchanged record.
+        let state_tree = match sage_db_format::state_merkle::StateMerkle::build(set.entries(), ledger) {
+            Ok(tree) => tree,
+            Err(error) => {
+                return Err(match error {
+                    sage_db_format::state_merkle::MerkleError::Budget(error) => {
+                        CommitRefusal::Refused(sage_db_types::framing::Refusal::Budget(error))
+                    }
+                    sage_db_format::state_merkle::MerkleError::Stopped(stop) => {
+                        CommitRefusal::Refused(sage_db_types::framing::Refusal::Stopped(stop))
+                    }
+                    sage_db_format::state_merkle::MerkleError::TooLarge => CommitRefusal::Encode,
+                });
+            }
+        };
+
         let state_digest = match sage_db_format::state::state_digest(&set, ledger) {
             Ok(digest) => digest,
             // A ledger refusal stays a refusal; a structural defect in the candidate is not a budget problem.
@@ -1792,6 +1792,9 @@ impl<F: FileSystem> Store<F> {
 
         let facts = ManifestFacts {
             state_digest,
+            // The incremental root over the same record set. Published alongside `state_digest` so
+            // a reader can verify either; the two agree on coverage and differ only in hash shape.
+            state_root: state_tree.root(),
             graph_digest,
             chain_digest,
             bookkeeping_digest,
@@ -2831,6 +2834,7 @@ pub(crate) fn resolve_observed<F: FileSystem>(
         &store.families,
         &observed.chain,
         start.as_ref().map(SelectedStart::as_replay_start),
+        None,
         limits,
         ledger,
     )?;
@@ -2880,6 +2884,54 @@ impl<F: FileSystem> Store<F> {
     }
 }
 
+/// Notified once per replayed version, with that version's accumulated record set.
+///
+/// Exists so a migration can read each version's state without a second replay: the loop already
+/// builds the set to check `state_digest`, so handing it out is free. An observer that copies the
+/// slice must do so itself; the borrow is only valid for the call.
+/// Replay a chain, handing each version's record set to `observer`.
+///
+/// The migration's entry point: it needs every version's set, and replay is the only thing that
+/// knows how to build them. Returns nothing because the caller wants the sets, not the fold.
+pub(crate) fn replay_collecting<F: FileSystem>(
+    fs: &F,
+    families: &crate::commit::Families<F>,
+    observed: &crate::open::ObservedRoot,
+    observer: &mut dyn VersionObserver,
+    limits: &Limits,
+    ledger: &mut dyn crate::lease::LeaseLedger,
+) -> Result<(), crate::open::OpenRefusal> {
+    replay_into_fold(
+        fs,
+        families,
+        &observed.chain,
+        None,
+        Some(observer),
+        limits,
+        ledger,
+    )
+    .map(|_| ())
+}
+
+/// Notified once per replayed version, with that version's accumulated record set.
+///
+/// Exists so a migration can read each version's state without a second replay: the loop already
+/// builds the set to check `state_digest`, so handing it out costs nothing extra. An observer that
+/// keeps the slice must copy it; the borrow is only valid for the call.
+pub trait VersionObserver {
+    /// One version's replayed record set, oldest first in the chain's replay order.
+    ///
+    /// # Errors
+    ///
+    /// Any refusal the observer wants to turn into an open failure. Returning `Err` aborts the
+    /// replay, which is what a migration wants when it cannot record a version.
+    fn observe(
+        &mut self,
+        version: u64,
+        entries: &[StateEntry],
+    ) -> Result<(), crate::open::OpenRefusal>;
+}
+
 /// Replay the observed chain from Genesis, building the fold, the current pin and the durable-current slot.
 ///
 /// Every version goes through `fold_actions` + `apply_owning`, so revision continuity is the SAME physical checker commit
@@ -2890,6 +2942,7 @@ fn replay_into_fold<F: FileSystem>(
     families: &crate::commit::Families<F>,
     chain: &[crate::open::ChainRow],
     start: Option<crate::checkpoint::ReplayStart<'_>>,
+    mut observer: Option<&mut dyn VersionObserver>,
     limits: &Limits,
     ledger: &mut dyn crate::lease::LeaseLedger,
 ) -> Result<
@@ -3199,14 +3252,45 @@ fn replay_into_fold<F: FileSystem>(
             }
         };
         match sage_db_format::state::state_digest(&set, ledger) {
-            Ok(digest) if digest == row.state_digest => {}
-            Ok(_) => return Err(OpenRefusal::Corrupt(CorruptReason::StateDigestMismatch)),
+            Ok(digest) => {
+                // Two shapes, two rules, and the difference is load-bearing:
+                //
+                // * a chain written before `state_root` existed carries only `state_digest`, so
+                //   that is the value to check;
+                // * a chain that publishes a root carries BOTH, and both must agree. Accepting a
+                //   match on either would let a forged `state_digest` pass while the untouched
+                //   root vouched for it — the false-claim case `root_corruption_r9` builds.
+                match row.state_root {
+                    Some(recorded) => {
+                        let root = match crate::fold::state_root_of_entries(set.entries(), ledger) {
+                            Ok(root) => root,
+                            Err(refusal) => {
+                                return Err(OpenRefusal::Refused(refusal));
+                            }
+                        };
+                        if digest != row.state_digest || root != recorded {
+                            return Err(OpenRefusal::Corrupt(CorruptReason::StateDigestMismatch));
+                        }
+                    }
+                    None => {
+                        if digest != row.state_digest {
+                            return Err(OpenRefusal::Corrupt(CorruptReason::StateDigestMismatch));
+                        }
+                    }
+                }
+            }
             Err(error) => {
                 return Err(crate::open::assembly_failure(error));
             }
         }
 
         current_set = set.into_entries();
+
+        // Hand this version's accumulated record set to an observer. It is already built for the
+        // digest check above, so nothing extra is computed here.
+        if let Some(observer) = observer.as_deref_mut() {
+            observer.observe(row.version, &current_set)?;
+        }
 
         // GRAPH: recomputed from THIS version's fold through the same physical helper commit uses.
         let (terms, assertions) = match graph_from_fold(&fold, ledger) {
@@ -3308,7 +3392,7 @@ pub(crate) fn backup_blob_union<F: FileSystem>(
     limits: &Limits,
     ledger: &mut dyn crate::lease::LeaseLedger,
 ) -> Result<Vec<[u8; 32]>, crate::open::OpenRefusal> {
-    let (fold, _current, _history) = replay_into_fold(fs, families, chain, None, limits, ledger)?;
+    let (fold, _current, _history) = replay_into_fold(fs, families, chain, None, None, limits, ledger)?;
     committed_blob_union(&fold, ledger)
 }
 

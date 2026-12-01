@@ -35,7 +35,7 @@ use sage_db_types::persist::StateEntry;
 use sage_db_types::query::ControlStop;
 
 /// Why a migration could not produce a chain.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum MigrateError {
     /// This attempt's ledger refused the work.
     Budget(sage_db_types::ledger::BudgetError),
@@ -51,6 +51,11 @@ pub enum MigrateError {
         /// Bytes that were needed.
         requested: usize,
     },
+    /// The filesystem seam refused an operation while publishing.
+    ///
+    /// Kept separate from `Allocation`: writing into a fresh root can fail for reasons that have
+    /// nothing to do with memory, and telling an operator to free memory would be wrong.
+    Filesystem(crate::fs::FsError),
 }
 
 /// Which consistency rule a migration found broken.
@@ -273,8 +278,13 @@ pub fn rewrite_manifest(
         created_at: source.created_at,
         rules_profile: source.rules_profile,
         rules_digest: source.rules_digest,
-        // The one field this migration exists to change.
-        state_digest: state_root,
+        // Kept as the sequential digest it always was: it is a different value from the Merkle
+        // root, both are verified, and overwriting it with the root would make the two columns
+        // redundant while breaking the rule that a published value must be reproducible from the
+        // bytes it describes.
+        state_digest: source.recorded_state_digest,
+        // The new field: what this migration exists to publish.
+        state_root: Some(state_root),
         graph_digest: source.graph_digest,
         chain_digest: source.chain_digest,
         bookkeeping_digest: source.bookkeeping_digest,
@@ -329,4 +339,350 @@ impl sage_db_types::framing::BytesSink for VecSink<'_> {
         self.out.extend_from_slice(bytes);
         Ok(())
     }
+}
+
+/// One version's replayed record set, as the observer received it.
+#[derive(Default)]
+pub struct VersionCollector {
+    /// Indexed by `version - 1`; oldest first.
+    sets: Vec<Vec<StateEntry>>,
+}
+
+impl crate::handle::VersionObserver for VersionCollector {
+    fn observe(
+        &mut self,
+        version: u64,
+        entries: &[StateEntry],
+    ) -> Result<(), crate::open::OpenRefusal> {
+        // Versions arrive oldest first, so the slot is exactly `version - 1`. A gap would mean the
+        // replay skipped a version, which a migration must not paper over.
+        let expected = self.sets.len() as u64 + 1;
+        if version != expected {
+            return Err(crate::open::OpenRefusal::Corrupt(
+                crate::open::CorruptReason::VersionDiscontinuity,
+            ));
+        }
+        self.sets.push(entries.to_vec());
+        Ok(())
+    }
+}
+
+/// What a completed migration produced.
+pub struct MigrationOutcome {
+    /// KB identity.
+    pub kb_uuid: KbUuid,
+    /// New `CURRENT` bytes.
+    pub current: Vec<u8>,
+    /// Every rewritten manifest, oldest first, as `(file name, encoded bytes)`.
+    pub manifests: Vec<(String, Vec<u8>)>,
+    /// The version `CURRENT` names.
+    pub version: u64,
+}
+
+impl MigrationOutcome {
+    /// The tip manifest's file hash, which `CURRENT` records.
+    #[must_use]
+    pub fn tip_sha256(&self) -> Option<[u8; 32]> {
+        self.manifests
+            .last()
+            .map(|(_, image)| sage_db_format::digest::raw_sha256(image))
+    }
+}
+
+/// Rewrite a chain so every version publishes its Merkle state root.
+///
+/// One replay collects every version's record set through the reader's own path, then the chain is
+/// rebuilt oldest-first so each manifest records its predecessor's **new** file hash. Nothing is
+/// written here: the caller publishes the result into a fresh root, because the source root's
+/// manifests keep their own names and bytes and a migration must stay reversible.
+///
+/// # Errors
+///
+/// [`MigrateError`] on budget/stop/consistency. A source chain that cannot be replayed is a
+/// consistency verdict, not a silent skip.
+pub fn rewrite_chain<F: crate::fs::FileSystem>(
+    fs: &F,
+    root: &F::Dir,
+    limits: &Limits,
+    ledger: &mut dyn crate::lease::LeaseLedger,
+) -> Result<MigrationOutcome, MigrateError> {
+    let families = crate::commit::open_families(fs, root).map_err(|_| {
+        MigrateError::Inconsistent(SageInconsistency::VersionGap {
+            expected: 1,
+            found: 0,
+        })
+    })?;
+    let observed = match crate::open::observe_root(fs, root, &families, limits, ledger) {
+        Ok(observed) => observed,
+        Err(refusal) => return Err(map_open_refusal(refusal)),
+    };
+
+    let mut collector = VersionCollector::default();
+    match crate::handle::replay_collecting(fs, &families, &observed, &mut collector, limits, ledger) {
+        Ok(()) => {}
+        Err(refusal) => return Err(map_open_refusal(refusal)),
+    }
+    if collector.sets.len() != observed.chain.len() {
+        return Err(MigrateError::Inconsistent(SageInconsistency::VersionGap {
+            expected: observed.chain.len() as u64,
+            found: collector.sets.len() as u64,
+        }));
+    }
+
+    let kb_uuid = observed.current.kb_uuid;
+    let mut manifests: Vec<(String, Vec<u8>)> = Vec::with_capacity(observed.chain.len());
+    let mut previous_name: Option<String> = None;
+    let mut previous_sha: Option<[u8; 32]> = None;
+
+    for row in observed.chain.iter().rev() {
+        let entries = &collector.sets[(row.version - 1) as usize];
+        let tx_file_name = transaction_file_name(row).ok_or(MigrateError::Inconsistent(
+            SageInconsistency::VersionGap {
+                expected: row.version,
+                found: 0,
+            },
+        ))?;
+
+        let source = VersionRewrite {
+            version: row.version,
+            kb_uuid: row.kb_uuid,
+            created_at: row.created_at,
+            rules_profile: row.rules_profile,
+            rules_digest: row.rules_digest,
+            graph_digest: row.graph_digest,
+            chain_digest: row.chain_digest,
+            bookkeeping_digest: row.bookkeeping_digest,
+            tx_file_name: &tx_file_name,
+            tx_file_sha256: row.tx_file_sha256,
+            entries,
+            recorded_state_digest: row.state_digest,
+        };
+        // The predecessor is the manifest rewritten in the previous iteration: same name, new hash.
+        let predecessor = match (&previous_name, previous_sha) {
+            (Some(name), Some(sha)) => Some(Predecessor {
+                name: name.as_str(),
+                file_sha256: sha,
+            }),
+            _ => None,
+        };
+        let rewritten = rewrite_manifest(&source, predecessor.as_ref(), ledger)?;
+
+        // A manifest's name embeds an id but never its own content, so the id is chosen here and
+        // need not be derived from the bytes. Reusing the source id would collide with a name the
+        // source root still holds under different bytes.
+        let id = crate::names::Id128::from_bytes(
+            row.version.to_le_bytes().iter().copied().cycle().take(16).collect::<Vec<_>>()[..]
+                .try_into()
+                .expect("16 bytes"),
+        );
+        let name = manifest_file_name(row.version, &id);
+        previous_name = Some(name.clone());
+        previous_sha = Some(rewritten.file_sha256);
+        manifests.push((name, rewritten.image));
+    }
+
+    let tip_sha256 = match &manifests.last() {
+        Some((_, image)) => sage_db_format::digest::raw_sha256(image),
+        None => {
+            return Err(MigrateError::Inconsistent(SageInconsistency::VersionGap {
+                expected: 1,
+                found: 0,
+            }));
+        }
+    };
+    let tip_name = match manifests.last() {
+        Some((name, _)) => name.clone(),
+        None => {
+            return Err(MigrateError::Inconsistent(SageInconsistency::VersionGap {
+                expected: 1,
+                found: 0,
+            }));
+        }
+    };
+
+    let mut current = Vec::new();
+    let to_encode = match sage_db_format::current::CurrentToEncode::new(
+        kb_uuid,
+        observed.version(),
+        &tip_name,
+        tip_sha256,
+    ) {
+        sage_db_types::framing::FormatOutcome::Ok(value) => value,
+        _ => return Err(MigrateError::Inconsistent(SageInconsistency::StateRootDiffers {
+            version: observed.version(),
+        })),
+    };
+    match sage_db_format::current::encode_current(&to_encode, &mut current, limits, ledger) {
+        sage_db_types::framing::FormatOutcome::Ok(()) => {}
+        sage_db_types::framing::FormatOutcome::Refused(sage_db_types::framing::Refusal::Budget(
+            error,
+        )) => return Err(MigrateError::Budget(error)),
+        sage_db_types::framing::FormatOutcome::Refused(
+            sage_db_types::framing::Refusal::Stopped(stop),
+        ) => return Err(MigrateError::Stopped(stop)),
+        sage_db_types::framing::FormatOutcome::Refused(
+            sage_db_types::framing::Refusal::Allocation { requested },
+        ) => return Err(MigrateError::Allocation { requested }),
+        _ => return Err(MigrateError::Inconsistent(SageInconsistency::StateRootDiffers {
+            version: observed.version(),
+        })),
+    }
+
+    Ok(MigrationOutcome {
+        kb_uuid,
+        current,
+        manifests,
+        version: observed.version(),
+    })
+}
+
+fn map_open_refusal(refusal: crate::open::OpenRefusal) -> MigrateError {
+    use sage_db_types::framing::Refusal;
+    match refusal {
+        crate::open::OpenRefusal::Refused(Refusal::Budget(error)) => MigrateError::Budget(error),
+        crate::open::OpenRefusal::Refused(Refusal::Stopped(stop)) => MigrateError::Stopped(stop),
+        crate::open::OpenRefusal::Refused(Refusal::Allocation { requested }) => {
+            MigrateError::Allocation { requested }
+        }
+        _ => MigrateError::Inconsistent(SageInconsistency::VersionGap {
+            expected: 1,
+            found: 0,
+        }),
+    }
+}
+
+fn transaction_file_name(row: &crate::open::ChainRow) -> Option<String> {
+    match row.tx_name {
+        crate::names::EntryName::Transaction(id) => {
+            let hex: String = crate::names::encode_id128(&id)
+                .iter()
+                .map(|byte| *byte as char)
+                .collect();
+            Some(format!("tx-{hex}.sgl"))
+        }
+        _ => None,
+    }
+}
+
+fn manifest_file_name(version: u64, id: &crate::names::Id128) -> String {
+    let hex: String = crate::names::encode_id128(id)
+        .iter()
+        .map(|byte| *byte as char)
+        .collect();
+    format!("v{version:06}-{hex}.sgm")
+}
+
+/// Publish a rewritten chain into a **fresh** root directory.
+///
+/// The destination must not exist. Publishing into the source root is refused by construction:
+/// manifest names embed an id and `publish_no_overwrite` rejects different bytes under an existing
+/// name, so a migration that tried would fail partway with a half-written root. A fresh root keeps
+/// the source chain intact and makes rollback a directory swap.
+///
+/// Order follows the commit protocol: manifests, sync the family, then `CURRENT`, sync the root.
+/// `CURRENT` last means an interrupted migration leaves a root with no commit root, which
+/// `open_existing` reports as `NotInitialized` rather than as a chain that half-exists.
+///
+/// # Errors
+///
+/// [`MigrateError`] and, through it, the seam's own failures.
+pub fn publish_into_new_root<F: crate::fs::FileSystem>(
+    fs: &F,
+    destination: &std::path::Path,
+    outcome: &MigrationOutcome,
+    ledger: &mut dyn crate::lease::LeaseLedger,
+) -> Result<(), MigrateError> {
+    use crate::fs::{CreateDir, Family, FsErrorKind};
+    use crate::names::{EntryName, RootName};
+    use crate::names::parse_id128;
+
+    let root = match fs.create_root(destination) {
+        Ok(root) => root,
+        Err(error) if error.kind() == FsErrorKind::AlreadyExists => {
+            // A destination that already exists is refused outright: writing into it could mix two
+            // chains, and the caller can choose another path.
+            return Err(MigrateError::Filesystem(error));
+        }
+        Err(error) => return Err(MigrateError::Filesystem(error)),
+    };
+
+    // The reader requires these families to exist; `init` creates them and so must a migration.
+    for family in [
+        Family::Manifests,
+        Family::Transactions,
+        Family::Blobs,
+        Family::Checkpoints,
+        Family::Staging,
+        Family::Cache,
+    ] {
+        if let Err(error) = fs.open_family(&root, family, CreateDir::IfMissing) {
+            return Err(MigrateError::Filesystem(error));
+        }
+    }
+    let manifests = match fs.open_family(&root, Family::Manifests, CreateDir::Never) {
+        Ok(dir) => dir,
+        Err(error) => return Err(MigrateError::Filesystem(error)),
+    };
+
+    for (name, image) in &outcome.manifests {
+        // The name was produced by `manifest_file_name` in this module, so a shape that does not
+        // parse is a defect here rather than bad input.
+        let rest = name
+            .strip_prefix('v')
+            .and_then(|r| r.strip_suffix(".sgm"))
+            .ok_or(MigrateError::Inconsistent(SageInconsistency::VersionGap {
+                expected: 0,
+                found: 0,
+            }))?;
+        let (version, id_hex) = rest.split_once('-').ok_or(MigrateError::Inconsistent(
+            SageInconsistency::VersionGap { expected: 0, found: 0 },
+        ))?;
+        let version: u64 = version.parse().map_err(|_| {
+            MigrateError::Inconsistent(SageInconsistency::VersionGap {
+                expected: 0,
+                found: 0,
+            })
+        })?;
+        let id = parse_id128(id_hex).ok_or(MigrateError::Inconsistent(
+            SageInconsistency::VersionGap { expected: 0, found: 0 },
+        ))?;
+        let entry = EntryName::Manifest { version, id };
+        let mut file = match fs.create_new(&manifests, entry) {
+            Ok(file) => file,
+            Err(error) => return Err(MigrateError::Filesystem(error)),
+        };
+        if let Err(error) = fs.write(&mut file, image) {
+            return Err(MigrateError::Filesystem(error));
+        }
+        if let Err(error) = fs.sync_file(&file) {
+            return Err(MigrateError::Filesystem(error));
+        }
+        drop(file);
+    }
+    if let Err(error) = fs.sync_dir(&manifests) {
+        return Err(MigrateError::Filesystem(error));
+    }
+
+    // `CURRENT` last: until it exists the root has no commit point and reads as uninitialized
+    // rather than as a partially written chain.
+    let staged = EntryName::Root(RootName::CurrentTmp);
+    let mut tmp = match fs.create_new(&root, staged) {
+        Ok(file) => file,
+        Err(error) => return Err(MigrateError::Filesystem(error)),
+    };
+    if let Err(error) = fs.write(&mut tmp, &outcome.current) {
+        return Err(MigrateError::Filesystem(error));
+    }
+    if let Err(error) = fs.sync_file(&tmp) {
+        return Err(MigrateError::Filesystem(error));
+    }
+    drop(tmp);
+    if let Err(error) = fs.replace_current(&root, staged, &root) {
+        return Err(MigrateError::Filesystem(error));
+    }
+    if let Err(error) = fs.sync_dir(&root) {
+        return Err(MigrateError::Filesystem(error));
+    }
+    let _ = ledger;
+    Ok(())
 }

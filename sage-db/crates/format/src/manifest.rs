@@ -61,6 +61,14 @@ pub const TAG_TX_FILE_SHA256: u16 = 204;
 /// Tag of `manifest.bookkeeping_digest` (§5).
 pub const TAG_BOOKKEEPING_DIGEST: u16 = 205;
 
+/// Tag of `manifest.state_root` (207), the incremental Merkle root of the record set.
+///
+/// Optional, and that is the whole point: a chain written before this field existed carries only
+/// `198 state_digest`, and a chain written after carries both. The reader verifies whichever ones
+/// are present, so a migrated chain and an unmigrated one both open. Making it required would have
+/// made the field a format break rather than an addition.
+pub const TAG_STATE_ROOT: u16 = 207;
+
 /// Bytes before the first manifest field: `field_count:u16`.
 const MANIFEST_COUNT_LEN: usize = 2;
 
@@ -102,6 +110,8 @@ pub struct ManifestHeader<'a> {
     pub chain_digest: [u8; 32],
     /// `205 bookkeeping_digest`.
     pub bookkeeping_digest: [u8; 32],
+    /// `207 state_root`, when the writer published the incremental root.
+    pub state_root: Option<[u8; 32]>,
     /// `203 tx_file_name`, borrowed.
     pub tx_file_name: &'a str,
     /// `204 tx_file_sha256`.
@@ -325,6 +335,7 @@ pub fn read_manifest<'a>(
     let mut graph_digest = None;
     let mut chain_digest = None;
     let mut bookkeeping_digest = None;
+    let mut state_root = None;
     let mut tx_file_name = None;
     let mut tx_file_sha256 = None;
     let mut prev_manifest_name = None;
@@ -349,6 +360,7 @@ pub fn read_manifest<'a>(
             &mut graph_digest,
             &mut chain_digest,
             &mut bookkeeping_digest,
+            &mut state_root,
             &mut tx_file_name,
             &mut tx_file_sha256,
             &mut prev_manifest_name,
@@ -394,6 +406,7 @@ pub fn read_manifest<'a>(
         graph_digest: required!(graph_digest, TAG_GRAPH_DIGEST),
         chain_digest: required!(chain_digest, TAG_CHAIN_DIGEST),
         bookkeeping_digest: required!(bookkeeping_digest, TAG_BOOKKEEPING_DIGEST),
+        state_root,
         tx_file_name: required!(tx_file_name, TAG_TX_FILE_NAME),
         tx_file_sha256: required!(tx_file_sha256, TAG_TX_FILE_SHA256),
         prev_manifest_name,
@@ -441,6 +454,7 @@ fn read_manifest_field<'a>(
     graph_digest: &mut Option<[u8; 32]>,
     chain_digest: &mut Option<[u8; 32]>,
     bookkeeping_digest: &mut Option<[u8; 32]>,
+    state_root: &mut Option<[u8; 32]>,
     tx_file_name: &mut Option<&'a str>,
     tx_file_sha256: &mut Option<[u8; 32]>,
     prev_manifest_name: &mut Option<&'a str>,
@@ -469,6 +483,7 @@ fn read_manifest_field<'a>(
         TAG_STATE_DIGEST => *state_digest = Some(reader.digest32().map_err(|_| corrupt())?),
         TAG_GRAPH_DIGEST => *graph_digest = Some(reader.digest32().map_err(|_| corrupt())?),
         TAG_CHAIN_DIGEST => *chain_digest = Some(reader.digest32().map_err(|_| corrupt())?),
+        TAG_STATE_ROOT => *state_root = Some(reader.digest32().map_err(|_| corrupt())?),
         TAG_BOOKKEEPING_DIGEST => {
             *bookkeeping_digest = Some(reader.digest32().map_err(|_| corrupt())?)
         }

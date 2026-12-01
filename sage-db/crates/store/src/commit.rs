@@ -247,7 +247,12 @@ impl sage_db_types::framing::BytesSink for Collect {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct ManifestFacts {
     /// Knowledge-state digest after this version.
+    ///
+    /// Still published: it is the value every pre-migration chain carries, and the reader verifies
+    /// it. `state_root` is the incremental value a migrated chain also carries.
     pub state_digest: [u8; 32],
+    /// Incremental Merkle root of the same record set.
+    pub state_root: [u8; 32],
     /// Active-graph digest after this version.
     pub graph_digest: [u8; 32],
     /// Digest covering the previous chain digest and this transaction.
@@ -526,6 +531,7 @@ fn prebuild_parts(
             rules_profile: header.rules_profile,
             rules_digest: header.rules_digest,
             state_digest: facts.state_digest,
+            state_root: Some(facts.state_root),
             graph_digest: facts.graph_digest,
             chain_digest: facts.chain_digest,
             bookkeeping_digest: facts.bookkeeping_digest,

@@ -137,6 +137,11 @@ pub struct DecodedManifest {
     pub chain_digest: [u8; 32],
     /// RequestOutcome / ImportSession / high-water-mark digest.
     pub bookkeeping_digest: [u8; 32],
+    /// Incremental Merkle root, when this writer publishes one.
+    ///
+    /// Optional so a chain written before the field existed still opens: the reader verifies
+    /// `state_digest` and, when present, also `state_root`.
+    pub state_root: Option<[u8; 32]>,
     /// Previous manifest name; absent exactly for genesis.
     pub prev_manifest_name: Option<String>,
     /// Previous manifest file digest; present iff `prev_manifest_name` is.
@@ -861,8 +866,10 @@ pub fn encode_manifest(
     let version = m.version.to_le_bytes();
     let profile = m.rules_profile.to_le_bytes();
 
-    let field_count =
-        11 + usize::from(prev_name_bytes.is_some()) + usize::from(m.prev_manifest_sha256.is_some());
+    let field_count = 11
+        + usize::from(prev_name_bytes.is_some())
+        + usize::from(m.prev_manifest_sha256.is_some())
+        + usize::from(m.state_root.is_some());
     let mut fields = match reserve_fields(field_count, ledger) {
         FormatOutcome::Ok(fields) => fields,
         other => return propagate(other),
@@ -908,6 +915,9 @@ pub fn encode_manifest(
         crate::manifest::TAG_TX_FILE_SHA256,
         &m.tx_file_sha256,
     ));
+    if let Some(root) = m.state_root.as_ref() {
+        fields.push(Field::new(crate::manifest::TAG_STATE_ROOT, root));
+    }
     fields.sort_unstable_by_key(|f| f.tag());
 
     let mut body: Vec<u8> = Vec::new();

@@ -247,8 +247,14 @@ pub struct ChainRow {
     pub rules_profile: u16,
     /// `manifest.rules_digest`.
     pub rules_digest: [u8; 32],
-    /// `manifest.state_digest`.
+    /// `manifest.state_digest`; always present.
     pub state_digest: [u8; 32],
+    /// `manifest.state_root`, when the writer published the incremental root.
+    ///
+    /// Optional because a chain written before the field existed carries only `state_digest`;
+    /// the reader accepts either, which is what lets a migrated chain and an unmigrated one both
+    /// open without a format version telling it which algorithm to use.
+    pub state_root: Option<[u8; 32]>,
     /// `manifest.graph_digest`.
     pub graph_digest: [u8; 32],
     /// `manifest.chain_digest`.
@@ -703,6 +709,7 @@ pub fn observe_root<F: FileSystem>(
             rules_profile: header.rules_profile,
             rules_digest: header.rules_digest,
             state_digest: header.state_digest,
+            state_root: header.state_root,
             graph_digest: header.graph_digest,
             chain_digest: header.chain_digest,
             bookkeeping_digest: header.bookkeeping_digest,

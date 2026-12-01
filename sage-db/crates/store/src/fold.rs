@@ -1439,6 +1439,28 @@ impl StateFold {
     }
 }
 
+/// The incremental root over a record set.
+///
+/// Lives beside the fold rather than on a tree the caller must remember to pass, so the reading
+/// path and the writing path cannot end up using different structures.
+///
+/// # Errors
+///
+/// [`Refusal`] on budget/stop, or an allocation refusal.
+pub fn state_root_of_entries(
+    entries: &[sage_db_types::persist::StateEntry],
+    ledger: &mut dyn crate::lease::LeaseLedger,
+) -> Result<[u8; 32], Refusal> {
+    match sage_db_format::state_merkle::StateMerkle::build(entries, ledger) {
+        Ok(tree) => Ok(tree.root()),
+        Err(sage_db_format::state_merkle::MerkleError::Budget(error)) => Err(Refusal::Budget(error)),
+        Err(sage_db_format::state_merkle::MerkleError::Stopped(stop)) => Err(Refusal::Stopped(stop)),
+        Err(sage_db_format::state_merkle::MerkleError::TooLarge) => {
+            Err(Refusal::Allocation { requested: 0 })
+        }
+    }
+}
+
 /// Admit only newly requested slot storage, then reserve it fallibly.
 /// Existing spare capacity is credit; exact reservation avoids geometric overgrowth.
 fn reserve_table<T>(
