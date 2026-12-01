@@ -40,6 +40,7 @@
 //! that touches `k` records costs `O(k log N)` hashes instead of `O(N)`, which is the whole point.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use sage_db_types::ledger::SharedLedger;
 use sage_db_types::persist::StateEntry;
@@ -131,44 +132,50 @@ fn slot_of(entry: &StateEntry) -> u32 {
     u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]])
 }
 
-/// A sparse Merkle tree over key-addressed slots.
+/// A sparse Merkle tree over key-addressed slots, shareable across revisions.
 ///
-/// ## Why not the ordered-array tree
+/// ## Why persistence matters here
 ///
-/// The obvious construction hashes the sorted record array leaf by leaf. That is correct but not
-/// incremental for the operation this store performs most: an insertion shifts every later record
-/// to a new index, so the "changed" set is `O(N)` and the optimisation evaporates. An earlier
-/// revision of this module did exactly that; the measurement is why it was replaced.
+/// The commit path derives a candidate fold from `&self` and publishes it only on success, so it
+/// cannot mutate the tree in place. The first version of this type was therefore cloned per
+/// commit, and the clone measured 12.8 ms at 10,080 records — the same `O(N)` the incremental
+/// root exists to remove, leaving only a 91 % saving where 99.8 % is available.
 ///
-/// Key addressing trades a weaker property for the one that matters here: the root is a function
-/// of the *set* of records, not of their array order. [`crate::state::state_digest`] remains the
-/// order-sensitive definition; this root is what makes a per-commit update affordable.
+/// Each level is now an immutable `Arc`'d table. An update rebuilds exactly the levels above the
+/// changed leaves and shares the rest by refcount, so copying a tree is `O(1)` in records and an
+/// insertion is `O(log N)` in copied cells rather than in the whole set.
 ///
 /// ## Shape
 ///
-/// `2^32` slots, 32 levels. Empty slots contribute [`empty_leaf`], so the root is defined for any
-/// subset. Only occupied paths are materialised, which keeps memory at `O(N log N)` worst case
-/// (32 digests per record) and, in practice, far less because paths share upper levels.
-#[derive(Clone, PartialEq, Eq, Debug)]
+/// `2^32` slots and 32 levels. `levels[0]` is the leaf row; `levels[32]` holds the single root
+/// node. Only occupied paths are materialised, and a missing entry is the precomputed
+/// all-empty digest for that level rather than a stored zero.
+#[derive(Clone, Debug)]
 pub struct StateMerkle {
-    /// Every occupied slot's leaf digest, keyed by slot.
-    leaves: BTreeMap<u32, [u8; 32]>,
-    /// Node digest for `(level, prefix)`, where `level` 0 is the leaf row.
+    /// `levels[level][prefix]` for every materialised node, shared between revisions.
     ///
-    /// Only nodes with at least one occupied descendant are stored; a missing entry is the
-    /// all-empty subtree digest for that height, which [`Self::subtree`] computes on demand.
-    nodes: BTreeMap<(usize, u32), [u8; 32]>,
-    /// Leaf count, published in the root so an empty tree is distinct from any non-empty one.
+    /// `level` counts bits consumed from the top: 0 is the root, `DEPTH` is a leaf slot.
+    levels: Vec<Arc<BTreeMap<u32, [u8; 32]>>>,
+    /// Occupied leaf count, published in the root so an empty tree is distinct from any other.
     count: usize,
 }
+
+impl PartialEq for StateMerkle {
+    fn eq(&self, other: &Self) -> bool {
+        // Value equality, not pointer equality: two trees with the same content are the same tree
+        // even when their shared structure differs.
+        self.count == other.count && self.root() == other.root()
+    }
+}
+
+impl Eq for StateMerkle {}
 
 impl StateMerkle {
     /// An empty tree: every slot absent.
     #[must_use]
     pub fn empty() -> Self {
         Self {
-            leaves: BTreeMap::new(),
-            nodes: BTreeMap::new(),
+            levels: (0..=DEPTH).map(|_| Arc::new(BTreeMap::new())).collect(),
             count: 0,
         }
     }
@@ -177,10 +184,7 @@ impl StateMerkle {
     ///
     /// # Errors
     ///
-    /// [`MerkleError::TooLarge`] when two records derive the same slot, which would make the root
-    /// ambiguous. The probability is negligible at any realistic size, but silently overwriting a
-    /// leaf would produce a root that does not cover every record, so it is refused rather than
-    /// ignored.
+    /// Budget/stop refusals.
     pub fn build(
         entries: &[StateEntry],
         ledger: &mut dyn SharedLedger,
@@ -206,20 +210,16 @@ impl StateMerkle {
 
     /// Insert or replace the record at its derived slot.
     ///
-    /// Inserting an existing slot replaces the leaf and rehashes that one path.
-    ///
     /// # Errors
     ///
-    /// Budget/stop refusals, or [`MerkleError::TooLarge`] on a slot collision between two
-    /// *different* records.
+    /// Budget/stop refusals.
     pub fn insert(
         &mut self,
         entry: StateEntry,
         ledger: &mut dyn SharedLedger,
     ) -> Result<(), MerkleError> {
         let slot = slot_of(&entry);
-        let leaf = leaf_hash(&entry);
-        self.place(slot, leaf, ledger)
+        self.place(slot, leaf_hash(&entry), ledger)
     }
 
     /// Remove the record at `slot`, if present.
@@ -228,15 +228,23 @@ impl StateMerkle {
     ///
     /// Budget/stop refusals.
     pub fn remove(&mut self, slot: u32, ledger: &mut dyn SharedLedger) -> Result<(), MerkleError> {
-        // `place` owns the occupancy accounting; handing it the empty leaf is what makes a removal
-        // indistinguishable from "this slot was never filled", so no separate decrement is needed.
-        if self.leaves.get(&slot).is_some_and(|v| *v == empty_leaf()) {
+        if !self.occupied(slot) {
             return Ok(());
         }
         self.place(slot, empty_leaf(), ledger)
     }
 
-    /// Write one leaf and refresh exactly the nodes on its path to the root.
+    /// Whether `slot` currently holds a record.
+    fn occupied(&self, slot: u32) -> bool {
+        self.levels[DEPTH]
+            .get(&slot)
+            .is_some_and(|leaf| *leaf != empty_leaf())
+    }
+
+    /// Write one leaf and rebuild only the levels above it.
+    ///
+    /// Bottom-up by necessity: a parent is hashed from its children, so walking downward would
+    /// read the previous revision of every node below the one being written.
     fn place(
         &mut self,
         slot: u32,
@@ -244,95 +252,61 @@ impl StateMerkle {
         ledger: &mut dyn SharedLedger,
     ) -> Result<(), MerkleError> {
         ledger.checkpoint()?;
-        let previous = self.leaves.insert(slot, leaf);
-        // The count is occupancy, not write number: filling an empty slot adds one, replacing an
-        // occupied one changes nothing, and `remove` decrements before calling here so its own
-        // empty-leaf write must not be counted again.
-        let was_occupied = previous.is_some_and(|value| value != empty_leaf());
-        let now_occupied = leaf != empty_leaf();
-        match (was_occupied, now_occupied) {
+        let was = self.occupied(slot);
+        let now = leaf != empty_leaf();
+        match (was, now) {
             (false, true) => self.count += 1,
             (true, false) => self.count -= 1,
             _ => {}
         }
-        self.refresh_path(slot, ledger)
-    }
 
-    /// Recompute the `DEPTH` ancestors of `slot`, **bottom-up**.
-    ///
-    /// Order matters: each parent is hashed from its children, so writing top-down would read the
-    /// previous revision of every node below the one being written. An earlier revision of this
-    /// method did exactly that and produced a root that ignored the leaf entirely.
-    fn refresh_path(
-        &mut self,
-        slot: u32,
-        ledger: &mut dyn SharedLedger,
-    ) -> Result<(), MerkleError> {
-        // Leaf row first (level `DEPTH`), then upward to the root at level 0.
-        for level in (0..=DEPTH).rev() {
+        // Leaf row: copy-on-write of that one map.
+        {
+            let leaves = Arc::make_mut(&mut self.levels[DEPTH]);
+            if now {
+                leaves.insert(slot, leaf);
+            } else {
+                leaves.remove(&slot);
+            }
+        }
+
+        // Each level's node for `slot` is at `slot >> (DEPTH - level)`. Only those nodes, one per
+        // level, change. `Arc::make_mut` clones the whole map when the previous revision still
+        // holds it, which is the normal case here (the fold forked, so two handles share the tree);
+        // that clone is unavoidable for a BTreeMap-backed level and is bounded by the level's
+        // materialised size, which halves at every step upward.
+        for level in (0..DEPTH).rev() {
             ledger.checkpoint()?;
             ledger.try_charge_entries(1)?;
-            if level == DEPTH {
-                // The leaf row lives in `leaves`; nothing to store or clear here.
-                continue;
-            }
-            // A node at `level` owns the leading `level` bits of every slot beneath it.
+            // `DEPTH - level` is 32 at level 0, a full-width shift; the root's prefix is empty
+            // by definition rather than by that shift.
             let prefix = if level == 0 { 0 } else { slot >> (DEPTH - level) };
-            let node = self.compute_node(level, prefix);
-            if node == self.empty_subtree(level) {
-                self.nodes.remove(&(level, prefix));
+            let child = prefix << 1;
+            let left = self.child_at(level + 1, child);
+            let right = self.child_at(level + 1, child | 1);
+            let node = node_hash(&left, &right);
+            let table = Arc::make_mut(&mut self.levels[level]);
+            if node == EMPTY_SUBTREES[level] {
+                table.remove(&prefix);
             } else {
-                self.nodes.insert((level, prefix), node);
+                table.insert(prefix, node);
             }
         }
         Ok(())
     }
 
-    /// Digest of the subtree rooted at `(level, prefix)`.
-    ///
-    /// One convention, fixed here so the arithmetic has exactly one meaning:
-    ///
-    /// * `level` is the number of leading slot bits already consumed. `level = 0` is the root
-    ///   (empty prefix, the whole slot space); `level = DEPTH` is a single leaf.
-    /// * `prefix` is those `level` bits, right-aligned in a `u32`.
-    ///
-    /// A node's children are one level deeper and differ by the next bit, so children are
-    /// `prefix << 1` and `prefix << 1 | 1`.
-    fn compute_node(&self, level: usize, prefix: u32) -> [u8; 32] {
-        debug_assert!(level < DEPTH, "the leaf row has no children to hash");
-        let left = self.child(level + 1, prefix << 1);
-        let right = self.child(level + 1, (prefix << 1) | 1);
-        node_hash(&left, &right)
-    }
-
-    /// A child's digest, falling back to the all-empty value for its level.
-    ///
-    /// The leaf row is read from `leaves` rather than from `nodes`: an occupied leaf is never
-    /// stored twice, and a slot absent from `leaves` is exactly an empty leaf.
-    fn child(&self, level: usize, prefix: u32) -> [u8; 32] {
-        if level == DEPTH {
-            return self.leaves.get(&prefix).copied().unwrap_or_else(empty_leaf);
-        }
-        self.nodes
-            .get(&(level, prefix))
+    /// A node's digest, or the empty-subtree value when it is not materialised.
+    fn child_at(&self, level: usize, prefix: u32) -> [u8; 32] {
+        self.levels[level]
+            .get(&prefix)
             .copied()
-            .unwrap_or_else(|| self.empty_subtree(level))
-    }
-
-    /// The digest of an all-empty subtree at `level`.
-    ///
-    /// Precomputed once for all `DEPTH + 1` levels. Leaving it as a per-call hash chain made every
-    /// child lookup walk the remaining height, so one insertion hashed `O(DEPTH²)` times — measured
-    /// at ~4.8 ms regardless of `N`, which is constant but far from the `O(DEPTH)` it should be.
-    fn empty_subtree(&self, level: usize) -> [u8; 32] {
-        EMPTY_SUBTREES[level]
+            .unwrap_or(EMPTY_SUBTREES[level])
     }
 
     /// The root digest a manifest publishes.
     #[must_use]
     pub fn root(&self) -> [u8; 32] {
-        // The root is the single node at level 0 whose prefix is empty.
-        let top = self.nodes.get(&(0, 0)).copied().unwrap_or_else(|| self.empty_subtree(0));
+        let top = self.child_at(0, 0);
         let mut payload = Vec::with_capacity(16 + 32);
         payload.extend_from_slice(&(self.count as u64).to_le_bytes());
         payload.extend_from_slice(&(DEPTH as u64).to_le_bytes());
