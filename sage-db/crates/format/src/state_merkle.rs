@@ -189,11 +189,60 @@ impl StateMerkle {
         entries: &[StateEntry],
         ledger: &mut dyn SharedLedger,
     ) -> Result<Self, MerkleError> {
-        let mut tree = Self::empty();
+        // Bulk construction, not `insert` per record. Repeating `insert` re-copies a level per
+        // record per level, i.e. `O(N^2)` in map copying: measured at 2.5 s for 10,080 records
+        // against 115 ms for the sequential digest it accompanies, which made the incremental root
+        // the most expensive part of a commit rather than the cheapest.
+        let mut leaves: BTreeMap<u32, [u8; 32]> = BTreeMap::new();
         for entry in entries {
-            tree.insert(entry.clone(), ledger)?;
+            ledger.checkpoint()?;
+            ledger.try_charge_entries(1)?;
+            let slot = slot_of(entry);
+            let leaf = leaf_hash(entry);
+            if leaf != empty_leaf() {
+                leaves.insert(slot, leaf);
+            }
         }
-        Ok(tree)
+        let count = leaves.len();
+
+        // One pass per level over the *occupied* prefixes only, so a sparse tree costs
+        // `O(occupied × DEPTH)` hashing and no repeated map copying.
+        //
+        // `levels[level]` keeps the same meaning `child_at` uses: `level` counts bits consumed from
+        // the top, so index 0 is the root and `DEPTH` is the leaf row. Filling bottom-up is the
+        // only order that lets each parent read finished children.
+        let mut levels: Vec<Arc<BTreeMap<u32, [u8; 32]>>> =
+            (0..=DEPTH).map(|_| Arc::new(BTreeMap::new())).collect();
+        levels[DEPTH] = Arc::new(leaves);
+
+        for level in (0..DEPTH).rev() {
+            ledger.checkpoint()?;
+            let child_level = &levels[level + 1];
+            let mut parents: BTreeMap<u32, [u8; 32]> = BTreeMap::new();
+            for prefix in child_level.keys() {
+                ledger.try_charge_entries(1)?;
+                // A child at `level + 1` has prefix `p`; its parent at `level` has `p >> 1`.
+                let parent = *prefix >> 1;
+                if parents.contains_key(&parent) {
+                    continue;
+                }
+                let child = parent << 1;
+                let left = child_level
+                    .get(&child)
+                    .copied()
+                    .unwrap_or(EMPTY_SUBTREES[level + 1]);
+                let right = child_level
+                    .get(&(child | 1))
+                    .copied()
+                    .unwrap_or(EMPTY_SUBTREES[level + 1]);
+                let node = node_hash(&left, &right);
+                if node != EMPTY_SUBTREES[level] {
+                    parents.insert(parent, node);
+                }
+            }
+            levels[level] = Arc::new(parents);
+        }
+        Ok(Self { levels, count })
     }
 
     /// Number of records covered.
