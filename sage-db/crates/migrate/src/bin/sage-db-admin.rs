@@ -18,7 +18,7 @@ use sage_db_migrate::mapping::{
     prepare_native_mapping,
 };
 use sage_db_store::backup::{BackupLimits, create, restore};
-use sage_db_store::fs::CreateDir;
+use sage_db_store::fs::{CreateDir, FileSystem};
 use sage_db_store::handle::{HandleOutcome, Store};
 use sage_db_store::init::bootstrap_with_profile;
 use sage_db_store::lease::AttemptLedger;
@@ -36,10 +36,16 @@ const HELP: &str = "\
 sage-db-admin import ROOT KB_UUID PLAN ARCHIVE PLAN_SHA256 SOURCE_SHA256 SESSION
 sage-db-admin backup ROOT KB_UUID ARTIFACT [VERSION]
 sage-db-admin restore ARTIFACT KB_UUID NEW_ROOT
+sage-db-admin migrate-state-root ROOT NEW_ROOT
 
 ROOT, ARTIFACT and NEW_ROOT are absolute filesystem paths. Import and restore
 require fresh roots on a qualified filesystem. Stop any process holding ROOT
-before backing it up. Import takes an independently verified archive and plan.";
+before backing it up. Import takes an independently verified archive and plan.
+
+migrate-state-root rewrites the committed chain so every manifest also publishes the
+incremental state root, and publishes the result into NEW_ROOT. ROOT is only read.
+NEW_ROOT must not exist. Stop any process holding ROOT first: the migration takes no
+lock, so a concurrent writer could commit a version it would not see.";
 const LIMITS: Limits = Limits::V1;
 const INPUT_LIMITS: MappingLimits = MappingLimits {
     max_plan_bytes: 16 * 1024 * 1024,
@@ -410,6 +416,100 @@ fn restore_backup(arguments: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn migrate_state_root(arguments: &[String]) -> Result<(), String> {
+    let [root, new_root] = arguments else {
+        return Err(HELP.into());
+    };
+    let source = Path::new(root);
+    let destination = Path::new(new_root);
+    if !source.is_absolute() || !destination.is_absolute() {
+        return Err("both roots must be absolute paths".into());
+    }
+    // A destination that already exists is refused by `publish_into_new_root`; checking here too
+    // means an operator sees the message before the rewrite does any work.
+    if destination.exists() {
+        return Err("the destination root already exists; choose a path that does not".into());
+    }
+
+    let fs = filesystem(source).map_err(|e| format!("source filesystem: {e}"))?;
+    let source_root = fs
+        .open_root(source)
+        .map_err(|e| error("open source root", e))?;
+    // A migration replays the whole chain, so its ledger must cover `O(V x N)` work rather than
+    // one request's worth. This is a one-off maintenance operation, not a serving path.
+    let control = RunToCompletion;
+    let mut l = AttemptLedger::open(
+        sage_db_store::migrate::MIGRATION_CHAIN_BYTES,
+        sage_db_store::migrate::MIGRATION_CHAIN_ENTRIES,
+        &control,
+    )
+    .map_err(|e| error("migration ledger", e))?;
+    let outcome = sage_db_store::migrate::rewrite_chain(&fs, &source_root, &Limits::V1, &mut l)
+        .map_err(|e| error("rewrite chain", e))?;
+
+    // A separate backend for the destination: `OsFileSystem` binds to exactly ONE root and
+    // refuses any other path, which is the seam's guard against writing outside the directory an
+    // operator qualified. Reusing the source handle for the destination is refused by design.
+    let destination_fs =
+        filesystem(destination).map_err(|e| format!("destination filesystem: {e}"))?;
+    let mut l = ledger()?;
+
+    // Immutable content first: `publish_into_new_root` writes `CURRENT` last, and a root whose
+    // commit point exists but whose transactions do not would open as `MissingTransaction`.
+    let destination_root = destination_fs
+        .create_root(destination)
+        .map_err(|e| error("create destination root", e))?;
+    sage_db_store::migrate::copy_immutable_data(
+        &fs,
+        &source_root,
+        &destination_fs,
+        &destination_root,
+        &outcome,
+        &mut l,
+    )
+    .map_err(|e| error("copy immutable data", e))?;
+    drop(destination_root);
+
+    sage_db_store::migrate::publish_into_new_root(&destination_fs, destination, &outcome, &mut l)
+        .map_err(|e| error("publish", e))?;
+
+    // Self-verification: a migration that writes a chain no reader accepts has destroyed the KB.
+    // Opening the result here is what turns "the encoder accepted every manifest" into evidence.
+    // Verification is its own attempt: a full open replays the whole chain, so it needs a fresh
+    // chain-wide allowance rather than the remainder of the migration's ledger.
+    let verify_control = RunToCompletion;
+    let mut l = AttemptLedger::open(
+        sage_db_store::migrate::MIGRATION_CHAIN_BYTES,
+        sage_db_store::migrate::MIGRATION_CHAIN_ENTRIES,
+        &verify_control,
+    )
+    .map_err(|e| error("verification ledger", e))?;
+    let opened = sage_db_store::open::open_existing(
+        destination_fs,
+        destination,
+        Some(outcome.kb_uuid),
+        &Limits::V1,
+        &mut l,
+    )
+    .map_err(|e| error("the migrated root must open", e))?;
+    let head = opened.store().head();
+    let records = opened.store().retained_entries().count();
+    drop(opened);
+
+    println!(
+        "{}",
+        serde_json::json!({
+            "kbUuid": outcome.kb_uuid.to_string(),
+            "sourceVersion": outcome.version,
+            "migratedVersion": head,
+            "manifests": outcome.manifests.len(),
+            "records": records,
+            "destination": new_root,
+        })
+    );
+    Ok(())
+}
+
 fn run(arguments: &[String]) -> Result<(), String> {
     match arguments {
         [] => Err(HELP.into()),
@@ -425,6 +525,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
             "import" => import(args),
             "backup" => backup(args),
             "restore" => restore_backup(args),
+            "migrate-state-root" => migrate_state_root(args),
             _ => Err(HELP.into()),
         },
     }

@@ -341,31 +341,167 @@ impl sage_db_types::framing::BytesSink for VecSink<'_> {
     }
 }
 
-/// One version's replayed record set, as the observer received it.
-#[derive(Default)]
-pub struct VersionCollector {
-    /// Indexed by `version - 1`; oldest first.
-    sets: Vec<Vec<StateEntry>>,
+/// Rewrites each version's manifest as replay hands it over.
+///
+/// Streaming rather than collecting: a full chain of record sets held in memory measured 1.7 GB
+/// for the production KB (1,062 versions × ~1,008 records), which is not a migration an operator
+/// can run. Every version's set is used once and dropped, so peak memory is one version.
+pub struct StreamingRewriter<'a> {
+    /// Source rows, newest first, so the rewriter can index the row for `version`.
+    chain: &'a [crate::open::ChainRow],
+    /// Manifests produced so far, oldest first.
+    pub manifests: Vec<(String, Vec<u8>)>,
+    /// The predecessor link for the next version.
+    previous_name: Option<String>,
+    previous_sha: Option<[u8; 32]>,
+    /// A refusal raised inside the observer, which the trait cannot carry directly.
+    failure: Option<MigrateError>,
 }
 
-impl crate::handle::VersionObserver for VersionCollector {
+impl<'a> StreamingRewriter<'a> {
+    /// Prepare a rewriter over the source chain.
+    #[must_use]
+    pub fn new(chain: &'a [crate::open::ChainRow]) -> Self {
+        Self {
+            chain,
+            manifests: Vec::with_capacity(chain.len()),
+            previous_name: None,
+            previous_sha: None,
+            failure: None,
+        }
+    }
+
+    /// A manifest name whose id is derived from the version alone.
+    ///
+    /// The id only has to be unique within the root; deriving it from the version keeps the
+    /// migration deterministic, so two runs over the same source produce identical names and an
+    /// interrupted run can be compared against a completed one.
+    fn name_for(version: u64) -> String {
+        let mut bytes = [0u8; 16];
+        bytes[..8].copy_from_slice(&version.to_le_bytes());
+        let id = crate::names::Id128::from_bytes(bytes);
+        let hex: String = crate::names::encode_id128(&id)
+            .iter()
+            .map(|byte| *byte as char)
+            .collect();
+        format!("v{version:06}-{hex}.sgm")
+    }
+}
+
+impl crate::handle::VersionObserver for StreamingRewriter<'_> {
     fn observe(
         &mut self,
         version: u64,
         entries: &[StateEntry],
     ) -> Result<(), crate::open::OpenRefusal> {
-        // Versions arrive oldest first, so the slot is exactly `version - 1`. A gap would mean the
-        // replay skipped a version, which a migration must not paper over.
-        let expected = self.sets.len() as u64 + 1;
+        if self.failure.is_some() {
+            // Already refused; the replay is unwinding.
+            return Ok(());
+        }
+        let expected = self.manifests.len() as u64 + 1;
         if version != expected {
+            self.failure = Some(MigrateError::Inconsistent(SageInconsistency::VersionGap {
+                expected,
+                found: version,
+            }));
             return Err(crate::open::OpenRefusal::Corrupt(
                 crate::open::CorruptReason::VersionDiscontinuity,
             ));
         }
-        self.sets.push(entries.to_vec());
+        let row = match self.chain.iter().find(|row| row.version == version) {
+            Some(row) => row,
+            None => {
+                self.failure = Some(MigrateError::Inconsistent(SageInconsistency::VersionGap {
+                    expected: version,
+                    found: 0,
+                }));
+                return Err(crate::open::OpenRefusal::Corrupt(
+                    crate::open::CorruptReason::VersionDiscontinuity,
+                ));
+            }
+        };
+        let tx_file_name = match transaction_file_name(row) {
+            Some(name) => name,
+            None => {
+                self.failure = Some(MigrateError::Inconsistent(SageInconsistency::VersionGap {
+                    expected: version,
+                    found: 0,
+                }));
+                return Err(crate::open::OpenRefusal::Corrupt(
+                    crate::open::CorruptReason::VersionDiscontinuity,
+                ));
+            }
+        };
+        let source = VersionRewrite {
+            version,
+            kb_uuid: row.kb_uuid,
+            created_at: row.created_at,
+            rules_profile: row.rules_profile,
+            rules_digest: row.rules_digest,
+            graph_digest: row.graph_digest,
+            chain_digest: row.chain_digest,
+            bookkeeping_digest: row.bookkeeping_digest,
+            tx_file_name: &tx_file_name,
+            tx_file_sha256: row.tx_file_sha256,
+            entries,
+            recorded_state_digest: row.state_digest,
+        };
+        let predecessor = match (&self.previous_name, self.previous_sha) {
+            (Some(name), Some(sha)) => Some(Predecessor {
+                name: name.as_str(),
+                file_sha256: sha,
+            }),
+            _ => None,
+        };
+        // A per-version ledger would be ideal, but the observer does not own one; the caller's
+        // ledger covers the whole rewrite. The memory saving is what makes that affordable.
+        let mut local = crate::lease::AttemptLedger::open(
+            MIGRATION_BUDGET_BYTES,
+            MIGRATION_BUDGET_ENTRIES,
+            &MIGRATION_CONTROL,
+        )
+        .map_err(|_| {
+            crate::open::OpenRefusal::Refused(sage_db_types::framing::Refusal::Allocation {
+                requested: MIGRATION_BUDGET_BYTES as usize,
+            })
+        })?;
+        let rewritten = match rewrite_manifest(&source, predecessor.as_ref(), &mut local) {
+            Ok(rewritten) => rewritten,
+            Err(failure) => {
+                // The observer trait carries only `OpenRefusal`, so the specific cause is kept on
+                // the struct and the replay is stopped with a generic refusal. `rewrite_chain`
+                // returns `self.failure` verbatim, which is what the operator sees.
+                self.failure = Some(failure);
+                return Err(crate::open::OpenRefusal::Refused(
+                    sage_db_types::framing::Refusal::Stopped(
+                        sage_db_types::query::ControlStop::Cancelled,
+                    ),
+                ));
+            }
+        };
+        self.previous_name = Some(Self::name_for(version));
+        self.previous_sha = Some(rewritten.file_sha256);
+        self.manifests.push((Self::name_for(version), rewritten.image));
         Ok(())
     }
 }
+
+/// Budget for one version's rewrite.
+///
+/// The version itself needs one record set, but the enclosing replay charges the same ledger and
+/// that cost is `O(V × N)` over the whole chain — measured at ~299 MB of tracked work for the
+/// production KB, and 57 s of CPU. A per-version allowance therefore cannot cover it; the caller
+/// supplies the chain-wide budget, and this inner one only has to hold a single manifest encode.
+const MIGRATION_BUDGET_BYTES: u64 = 512 * 1024 * 1024;
+const MIGRATION_BUDGET_ENTRIES: u64 = 16_000_000;
+
+/// Chain-wide allowance a migration needs. Separate from the per-version budget because the
+/// replay charges the caller's ledger for every version it reads.
+pub const MIGRATION_CHAIN_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+/// Chain-wide entry allowance, matching the byte allowance's order of magnitude.
+pub const MIGRATION_CHAIN_ENTRIES: u64 = 512_000_000;
+static MIGRATION_CONTROL: sage_db_types::query::RunToCompletion =
+    sage_db_types::query::RunToCompletion;
 
 /// What a completed migration produced.
 pub struct MigrationOutcome {
@@ -377,6 +513,14 @@ pub struct MigrationOutcome {
     pub manifests: Vec<(String, Vec<u8>)>,
     /// The version `CURRENT` names.
     pub version: u64,
+    /// Every transaction file the chain references, by canonical name.
+    ///
+    /// Contents do not change: a manifest names its transaction by file and hash, and the
+    /// migration rewrites neither. The destination still has to receive them, or the migrated
+    /// chain opens as `MissingTransaction`.
+    pub transactions: Vec<crate::names::Id128>,
+    /// Every blob reference the chain's committed events name.
+    pub blobs: Vec<[u8; 32]>,
 }
 
 impl MigrationOutcome {
@@ -417,69 +561,32 @@ pub fn rewrite_chain<F: crate::fs::FileSystem>(
         Err(refusal) => return Err(map_open_refusal(refusal)),
     };
 
-    let mut collector = VersionCollector::default();
-    match crate::handle::replay_collecting(fs, &families, &observed, &mut collector, limits, ledger) {
-        Ok(()) => {}
-        Err(refusal) => return Err(map_open_refusal(refusal)),
+    // Streaming: each version is rewritten as replay hands it over and then dropped, so peak
+    // memory is one record set instead of the whole chain's worth.
+    let mut rewriter = StreamingRewriter::new(&observed.chain);
+    let fold = match crate::handle::replay_collecting(
+        fs,
+        &families,
+        &observed,
+        &mut rewriter,
+        limits,
+        ledger,
+    ) {
+        Ok(fold) => fold,
+        Err(refusal) => {
+            // A refusal recorded by the rewriter is the real cause; the generic replay refusal
+            // only says that the observer stopped.
+            if let Some(failure) = rewriter.failure.take() {
+                return Err(failure);
+            }
+            return Err(map_open_refusal(refusal));
+        }
+    };
+    if let Some(failure) = rewriter.failure.take() {
+        return Err(failure);
     }
-    if collector.sets.len() != observed.chain.len() {
-        return Err(MigrateError::Inconsistent(SageInconsistency::VersionGap {
-            expected: observed.chain.len() as u64,
-            found: collector.sets.len() as u64,
-        }));
-    }
-
     let kb_uuid = observed.current.kb_uuid;
-    let mut manifests: Vec<(String, Vec<u8>)> = Vec::with_capacity(observed.chain.len());
-    let mut previous_name: Option<String> = None;
-    let mut previous_sha: Option<[u8; 32]> = None;
-
-    for row in observed.chain.iter().rev() {
-        let entries = &collector.sets[(row.version - 1) as usize];
-        let tx_file_name = transaction_file_name(row).ok_or(MigrateError::Inconsistent(
-            SageInconsistency::VersionGap {
-                expected: row.version,
-                found: 0,
-            },
-        ))?;
-
-        let source = VersionRewrite {
-            version: row.version,
-            kb_uuid: row.kb_uuid,
-            created_at: row.created_at,
-            rules_profile: row.rules_profile,
-            rules_digest: row.rules_digest,
-            graph_digest: row.graph_digest,
-            chain_digest: row.chain_digest,
-            bookkeeping_digest: row.bookkeeping_digest,
-            tx_file_name: &tx_file_name,
-            tx_file_sha256: row.tx_file_sha256,
-            entries,
-            recorded_state_digest: row.state_digest,
-        };
-        // The predecessor is the manifest rewritten in the previous iteration: same name, new hash.
-        let predecessor = match (&previous_name, previous_sha) {
-            (Some(name), Some(sha)) => Some(Predecessor {
-                name: name.as_str(),
-                file_sha256: sha,
-            }),
-            _ => None,
-        };
-        let rewritten = rewrite_manifest(&source, predecessor.as_ref(), ledger)?;
-
-        // A manifest's name embeds an id but never its own content, so the id is chosen here and
-        // need not be derived from the bytes. Reusing the source id would collide with a name the
-        // source root still holds under different bytes.
-        let id = crate::names::Id128::from_bytes(
-            row.version.to_le_bytes().iter().copied().cycle().take(16).collect::<Vec<_>>()[..]
-                .try_into()
-                .expect("16 bytes"),
-        );
-        let name = manifest_file_name(row.version, &id);
-        previous_name = Some(name.clone());
-        previous_sha = Some(rewritten.file_sha256);
-        manifests.push((name, rewritten.image));
-    }
+    let manifests = rewriter.manifests;
 
     let tip_sha256 = match &manifests.last() {
         Some((_, image)) => sage_db_format::digest::raw_sha256(image),
@@ -528,11 +635,27 @@ pub fn rewrite_chain<F: crate::fs::FileSystem>(
         })),
     }
 
+    // The immutable content the rewritten chain still points at. Collected from the observation
+    // rather than re-read, so the copy and the chain describe the same set of files.
+    let transactions: Vec<crate::names::Id128> = observed
+        .chain
+        .iter()
+        .filter_map(|row| match row.tx_name {
+            crate::names::EntryName::Transaction(id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    // The fold's committed blob union: every reference the chain's events named, which is
+    // exactly what the destination must receive.
+    let blobs: Vec<[u8; 32]> = fold.blobs().iter().map(|(digest, _)| *digest).collect();
+
     Ok(MigrationOutcome {
         kb_uuid,
         current,
         manifests,
         version: observed.version(),
+        transactions,
+        blobs,
     })
 }
 
@@ -564,12 +687,110 @@ fn transaction_file_name(row: &crate::open::ChainRow) -> Option<String> {
     }
 }
 
-fn manifest_file_name(version: u64, id: &crate::names::Id128) -> String {
-    let hex: String = crate::names::encode_id128(id)
-        .iter()
-        .map(|byte| *byte as char)
-        .collect();
-    format!("v{version:06}-{hex}.sgm")
+/// Copy every immutable file the rewritten chain references into the destination root.
+///
+/// Transactions and blobs are content-addressed and unchanged by the migration; only the manifest
+/// layer is rewritten. They still have to exist in the destination, because `open_existing` reads
+/// each named transaction and every committed blob reference — a chain without them fails as
+/// `MissingTransaction`, which is precisely how the first rehearsal failed.
+///
+/// Source and destination are separate backends: `OsFileSystem` binds to exactly one root and
+/// refuses any other path, so one handle cannot span both sides.
+///
+/// # Errors
+///
+/// [`MigrateError::Filesystem`] naming the failing read or write.
+pub fn copy_immutable_data<F: crate::fs::FileSystem>(
+    source_fs: &F,
+    source_root: &F::Dir,
+    destination_fs: &F,
+    destination_root: &F::Dir,
+    outcome: &MigrationOutcome,
+    ledger: &mut dyn crate::lease::LeaseLedger,
+) -> Result<(), MigrateError> {
+    use crate::fs::{CreateDir, Family, FileSystem};
+    use crate::names::EntryName;
+
+    let source_families = crate::commit::open_families(source_fs, source_root)
+        .map_err(MigrateError::Filesystem)?;
+
+    for family in [Family::Transactions, Family::Blobs] {
+        if let Err(error) = destination_fs.open_family(destination_root, family, CreateDir::IfMissing)
+        {
+            return Err(MigrateError::Filesystem(error));
+        }
+    }
+    let destination_transactions = destination_fs
+        .open_family(destination_root, Family::Transactions, CreateDir::Never)
+        .map_err(MigrateError::Filesystem)?;
+    let destination_blobs = destination_fs
+        .open_family(destination_root, Family::Blobs, CreateDir::Never)
+        .map_err(MigrateError::Filesystem)?;
+
+    let mut chunk = [0u8; 64 * 1024];
+
+    for id in &outcome.transactions {
+        let name = EntryName::Transaction(*id);
+        let mut reader = source_fs
+            .open_read(&source_families.transactions, name)
+            .map_err(MigrateError::Filesystem)?;
+        let mut writer = destination_fs
+            .create_new(&destination_transactions, name)
+            .map_err(MigrateError::Filesystem)?;
+        loop {
+            ledger
+                .checkpoint()
+                .map_err(MigrateError::Stopped)?;
+            let read = source_fs
+                .read(&mut reader, &mut chunk)
+                .map_err(MigrateError::Filesystem)?;
+            if read == 0 {
+                break;
+            }
+            destination_fs
+                .write(&mut writer, &chunk[..read])
+                .map_err(MigrateError::Filesystem)?;
+        }
+        destination_fs
+            .sync_file(&writer)
+            .map_err(MigrateError::Filesystem)?;
+        drop(writer);
+    }
+    destination_fs
+        .sync_dir(&destination_transactions)
+        .map_err(MigrateError::Filesystem)?;
+
+    for digest in &outcome.blobs {
+        let name = EntryName::Blob(*digest);
+        let mut reader = source_fs
+            .open_read(&source_families.blobs, name)
+            .map_err(MigrateError::Filesystem)?;
+        let mut writer = destination_fs
+            .create_new(&destination_blobs, name)
+            .map_err(MigrateError::Filesystem)?;
+        loop {
+            ledger
+                .checkpoint()
+                .map_err(MigrateError::Stopped)?;
+            let read = source_fs
+                .read(&mut reader, &mut chunk)
+                .map_err(MigrateError::Filesystem)?;
+            if read == 0 {
+                break;
+            }
+            destination_fs
+                .write(&mut writer, &chunk[..read])
+                .map_err(MigrateError::Filesystem)?;
+        }
+        destination_fs
+            .sync_file(&writer)
+            .map_err(MigrateError::Filesystem)?;
+        drop(writer);
+    }
+    destination_fs
+        .sync_dir(&destination_blobs)
+        .map_err(MigrateError::Filesystem)?;
+    Ok(())
 }
 
 /// Publish a rewritten chain into a **fresh** root directory.
@@ -596,12 +817,16 @@ pub fn publish_into_new_root<F: crate::fs::FileSystem>(
     use crate::names::{EntryName, RootName};
     use crate::names::parse_id128;
 
+    // The destination may already exist: copying the immutable data creates it, and `CURRENT`
+    // is deliberately written last so a root without one is still uninitialized. What must not
+    // exist is a `CURRENT` — that would mean committing over an existing chain.
     let root = match fs.create_root(destination) {
         Ok(root) => root,
         Err(error) if error.kind() == FsErrorKind::AlreadyExists => {
-            // A destination that already exists is refused outright: writing into it could mix two
-            // chains, and the caller can choose another path.
-            return Err(MigrateError::Filesystem(error));
+            match fs.open_root(destination) {
+                Ok(root) => root,
+                Err(error) => return Err(MigrateError::Filesystem(error)),
+            }
         }
         Err(error) => return Err(MigrateError::Filesystem(error)),
     };

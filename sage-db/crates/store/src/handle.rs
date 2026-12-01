@@ -2941,8 +2941,10 @@ pub(crate) fn replay_collecting<F: FileSystem>(
     observer: &mut dyn VersionObserver,
     limits: &Limits,
     ledger: &mut dyn crate::lease::LeaseLedger,
-) -> Result<(), crate::open::OpenRefusal> {
-    replay_into_fold(
+) -> Result<crate::fold::StateFold, crate::open::OpenRefusal> {
+    // The fold is returned because it holds the committed blob union: a caller that must copy the
+    // referenced content (a migration) cannot get it from the observer, which only sees records.
+    let (fold, _current_set, _history) = replay_into_fold(
         fs,
         families,
         &observed.chain,
@@ -2950,8 +2952,8 @@ pub(crate) fn replay_collecting<F: FileSystem>(
         Some(observer),
         limits,
         ledger,
-    )
-    .map(|_| ())
+    )?;
+    Ok(fold)
 }
 
 /// Notified once per replayed version, with that version's accumulated record set.
