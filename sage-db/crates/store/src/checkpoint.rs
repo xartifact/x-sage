@@ -1,0 +1,530 @@
+//! Record checkpoint publication and selection: the open-path accelerator.
+//!
+//! `storage.md` §3 calls a checkpoint a "日志前缀的加速投影" — a projection of the log prefix that
+//! is reconstructible, never authoritative. This module owns the two operations that assertion
+//! requires:
+//!
+//! * **publish** one projection for a committed version, from a fold this process already holds;
+//! * **select** the newest projection that still binds to the observed CURRENT chain, or report
+//!   that none does.
+//!
+//! ## The binding rule, and why a mismatch is a discard
+//!
+//! A checkpoint records the four digests the manifest at its version published, plus that
+//! version. Selection reads the manifest chain first and compares. A checkpoint that disagrees is
+//! **dropped, not repaired** (§6): re-deriving its digests from its own contents would make the
+//! projection a second authority, and a "repaired" projection is exactly what the log-then-sync
+//! protocol exists to avoid.
+//!
+//! ## Cost model
+//!
+//! Replaying `V` versions each re-derives the state, graph and bookkeeping digests over the whole
+//! record set, so the work is `O(V·N)` and the retained budget grows with it. A checkpoint lets
+//! the open path start from one version's worth of records and replay only the tail. That is the
+//! whole reason this file exists; a delta checkpoint would save bytes but not work.
+//!
+//! ## What is deliberately absent
+//!
+//! No eviction, no GC, and no automatic publication. Those need a maintenance barrier and a quota
+//! policy that this slice does not have; a caller that does not publish keeps today's behaviour.
+
+use sage_db_format::checkpoint::{
+    Checkpoint, CheckpointDigests, CheckpointError, checkpoint_binds, decode_checkpoint,
+    encode_checkpoint,
+};
+use sage_db_types::framing::Limits;
+use sage_db_types::identity::KbUuid;
+use sage_db_types::persist::{
+    ImportSessionRecord, RequestOutcomeEvent, StateEntry, Watermark,
+};
+use sage_db_types::query::ControlStop;
+
+use crate::commit::Families;
+use crate::fs::{CreateDir, Family, FileSystem, FsError, FsErrorKind};
+use crate::lease::LeaseLedger;
+use crate::names::{EntryName, Id128};
+use crate::open::{CorruptReason, OpenRefusal, OpenStep};
+
+/// The largest checkpoint payload this build accepts, before per-file limits apply.
+///
+/// A checkpoint holds every current record plus bookkeeping rows, so it is bounded by the KB's
+/// live size rather than by one transaction. The ceiling exists so a damaged length prefix
+/// cannot make the reader reserve an arbitrary buffer.
+const MAX_CHECKPOINT_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Why checkpoint selection could not produce a usable projection.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum CheckpointUnavailable {
+    /// The `checkpoints/` family is absent or holds no entries. Not an error: an absent
+    /// accelerator is the normal state for a KB that never published one.
+    Absent,
+    /// A checkpoint exists but does not bind to the observed chain, or cannot be decoded.
+    ///
+    /// Carries the reason so an operator can tell a stale projection (replay more) from a
+    /// damaged one (the projection is wrong, and replay is still correct).
+    Discarded(CheckpointError),
+    /// Reading the family failed for a reason that is not "nothing there".
+    Filesystem(FsError),
+}
+
+/// What one selection attempt accepted.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SelectedCheckpoint {
+    /// The decoded projection.
+    pub checkpoint: Checkpoint,
+    /// How many checkpoints were examined before this one was accepted.
+    pub candidates: usize,
+    /// How many were discarded as stale or damaged.
+    pub discarded: usize,
+}
+
+/// The state a caller publishes into a checkpoint.
+pub struct CheckpointSource<'a> {
+    /// The KB this projection describes.
+    pub kb_uuid: KbUuid,
+    /// Version the projection is valid at.
+    pub version: u64,
+    /// The four digests the manifest at `version` published.
+    pub digests: CheckpointDigests,
+    /// One canonical event image per live record at `version`.
+    pub events: &'a [Vec<u8>],
+    /// Committed outcomes, ascending by key.
+    pub outcomes: &'a [RequestOutcomeEvent],
+    /// Committed import sessions, ascending by id.
+    pub imports: &'a [ImportSessionRecord],
+    /// Id-space high-water marks, ascending by space.
+    pub watermarks: &'a [Watermark],
+}
+
+fn refusal(error: FsError) -> OpenRefusal {
+    crate::open::fs_failure(OpenStep::ReadTransaction, error)
+}
+
+/// Publish a checkpoint for `source`.
+///
+/// The write follows the same staging discipline as every other artifact: create under
+/// `staging/`, write, sync the file, publish without overwriting, then sync the destination
+/// directory. A checkpoint that is not durable must not be selectable, so the directory sync is
+/// part of the operation rather than the caller's.
+///
+/// # Errors
+///
+/// [`OpenRefusal`]: budget/control refusals keep their own class, and a `HashMismatch` on publish
+/// means a *different* projection already occupies that name — which can only happen if the
+/// caller reused an id, so it is reported rather than overwritten.
+pub fn publish<F: FileSystem>(
+    fs: &F,
+    root: &F::Dir,
+    families: &Families<F>,
+    source: &CheckpointSource<'_>,
+    identity: Id128,
+    limits: &Limits,
+    ledger: &mut dyn LeaseLedger,
+) -> Result<(), OpenRefusal> {
+    ledger
+        .try_charge_entries(1)
+        .map_err(|e| OpenRefusal::Refused(sage_db_types::framing::Refusal::Budget(e)))?;
+
+    let checkpoint = Checkpoint {
+        kb_uuid: source.kb_uuid,
+        version: source.version,
+        digests: source.digests,
+        events: source.events.to_vec(),
+        outcomes: source.outcomes.to_vec(),
+        imports: source.imports.to_vec(),
+        watermarks: source.watermarks.to_vec(),
+    };
+
+    let mut image = Vec::new();
+    encode_checkpoint(
+        &checkpoint,
+        &mut image,
+        limits.max_string_bytes,
+        limits.max_block_raw_bytes as u32,
+        ledger,
+    )
+    .map_err(checkpoint_refusal)?;
+
+    let checkpoints = fs
+        .open_family(root, Family::Checkpoints, CreateDir::IfMissing)
+        .map_err(refusal)?;
+
+    let staged = EntryName::Staging {
+        kind: crate::names::StagingKind::Checkpoint,
+        id: identity,
+    };
+    let mut file = fs.create_new(&families.staging, staged).map_err(refusal)?;
+    let outcome = fs.write(&mut file, &image).map_err(refusal)?;
+    if outcome.written != image.len() {
+        return Err(OpenRefusal::ReadLengthMismatch {
+            expected: image.len(),
+            actual: outcome.written,
+        });
+    }
+    fs.sync_file(&file).map_err(refusal)?;
+    drop(file);
+
+    let report = fs
+        .hash_bounded(&families.staging, staged, image.len() as u64, ledger)
+        .map_err(refusal)?;
+    if report.sha256 == [0u8; 32] {
+        // A zero digest cannot be a real result of hashing real bytes.
+        return Err(OpenRefusal::Corrupt(CorruptReason::BlobMismatch));
+    }
+
+    let destination = EntryName::Checkpoint(identity);
+    fs.publish_no_overwrite(
+        &families.staging,
+        staged,
+        &checkpoints,
+        destination,
+        &report,
+        ledger,
+    )
+    .map_err(refusal)?;
+    fs.sync_dir(&checkpoints).map_err(refusal)?;
+    Ok(())
+}
+
+fn checkpoint_refusal(error: CheckpointError) -> OpenRefusal {
+    match error {
+        CheckpointError::Budget(error) => {
+            OpenRefusal::Refused(sage_db_types::framing::Refusal::Budget(error))
+        }
+        CheckpointError::Stopped(stop) => {
+            OpenRefusal::Refused(sage_db_types::framing::Refusal::Stopped(stop))
+        }
+        CheckpointError::Allocation { requested } => {
+            OpenRefusal::Refused(sage_db_types::framing::Refusal::Allocation { requested })
+        }
+        // A checkpoint that cannot be encoded is this build's defect, not the disk's: the
+        // caller handed it a fold it already holds. Reported as a structural refusal so it is
+        // never mistaken for damaged chain content.
+        CheckpointError::Format(_) => OpenRefusal::Unsupported(crate::open::UnsupportedReason::FileKind),
+    }
+}
+
+/// Select the newest checkpoint that binds to `version` and `digests`.
+///
+/// Returns [`CheckpointUnavailable::Absent`] when the family does not exist or is empty, which is
+/// the ordinary state for a KB that never published one — the caller then replays from Genesis as
+/// before.
+///
+/// # Errors
+///
+/// [`OpenRefusal`] for budget/control refusals. A damaged or stale checkpoint is *not* an error:
+/// it is reported as `Discarded` so the caller can replay instead, because the log remains sound.
+pub fn select<F: FileSystem>(
+    fs: &F,
+    root: &F::Dir,
+    version: u64,
+    digests: &CheckpointDigests,
+    limits: &Limits,
+    ledger: &mut dyn LeaseLedger,
+) -> Result<Result<SelectedCheckpoint, CheckpointUnavailable>, OpenRefusal> {
+    let checkpoints = match fs.open_family(root, Family::Checkpoints, CreateDir::Never) {
+        Ok(dir) => dir,
+        Err(error) if error.kind() == FsErrorKind::NotFound => {
+            return Ok(Err(CheckpointUnavailable::Absent));
+        }
+        Err(error) => return Err(refusal(error)),
+    };
+
+    // Names are `cp-<id>.sgb` and carry no version, so every candidate is read and the binding
+    // check decides. Checkpoints are few and large, not many and small, so listing is not the
+    // cost; decoding is, and it happens once per candidate.
+    let mut names: Vec<Id128> = Vec::new();
+    let walk = fs.for_each_entry(&checkpoints, ledger, &mut |name| {
+        // The classifier is total and never fails, so a stray operator file in the family is
+        // skipped rather than turning an accelerator into an open failure.
+        if let crate::names::WalkedName::Checkpoint = crate::names::classify_walked(name)
+            && let Some(id) = name
+                .strip_prefix("cp-")
+                .and_then(|rest| rest.strip_suffix(".sgb"))
+                .and_then(crate::names::parse_id128)
+        {
+            if names.try_reserve(1).is_err() {
+                return crate::fs::Each::Stop;
+            }
+            names.push(id);
+        }
+        crate::fs::Each::Continue
+    });
+    if let Err(error) = walk
+        && error.kind() != FsErrorKind::NotFound
+    {
+        return Ok(Err(CheckpointUnavailable::Filesystem(error)));
+    }
+    if names.is_empty() {
+        return Ok(Err(CheckpointUnavailable::Absent));
+    }
+
+    let mut candidates = 0usize;
+    let mut discarded = 0usize;
+    let mut last_discard: Option<CheckpointError> = None;
+    let mut best: Option<Checkpoint> = None;
+    for id in names {
+        ledger
+            .try_charge_entries(1)
+            .map_err(|e| OpenRefusal::Refused(sage_db_types::framing::Refusal::Budget(e)))?;
+        ledger
+            .checkpoint()
+            .map_err(|s| OpenRefusal::Refused(sage_db_types::framing::Refusal::Stopped(s)))?;
+        candidates += 1;
+
+        let name = EntryName::Checkpoint(id);
+        let size = match fs.size(&checkpoints, name) {
+            Ok(size) => size,
+            Err(error) if error.kind() == FsErrorKind::NotFound => continue,
+            Err(error) => return Ok(Err(CheckpointUnavailable::Filesystem(error))),
+        };
+        if size > MAX_CHECKPOINT_BYTES || size == 0 {
+            discarded += 1;
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if bytes.try_reserve_exact(size as usize).is_err() {
+            return Err(OpenRefusal::Refused(
+                sage_db_types::framing::Refusal::Allocation {
+                    requested: size as usize,
+                },
+            ));
+        }
+        if let Err(error) = crate::open::read_whole(
+            fs,
+            &checkpoints,
+            name,
+            &mut bytes,
+            OpenStep::ReadCurrent,
+            MAX_CHECKPOINT_BYTES,
+            ledger,
+        ) {
+            // A candidate that cannot be read is discarded like a stale one: replay is still
+            // correct, and stopping the open would turn an accelerator into a dependency.
+            match error {
+                OpenRefusal::Refused(_) => return Err(error),
+                _ => {
+                    discarded += 1;
+                    last_discard = Some(CheckpointError::Format(
+                        sage_db_types::framing::FormatError::Corrupt(
+                            sage_db_types::framing::CorruptReason::CheckpointStructure,
+                        ),
+                    ));
+                    continue;
+                }
+            }
+        }
+        let decoded = match decode_checkpoint(&bytes, limits.max_block_raw_bytes as u32, ledger) {
+            Ok(checkpoint) => checkpoint,
+            Err(CheckpointError::Budget(error)) => {
+                return Err(OpenRefusal::Refused(
+                    sage_db_types::framing::Refusal::Budget(error),
+                ));
+            }
+            Err(CheckpointError::Stopped(stop)) => {
+                return Err(OpenRefusal::Refused(
+                    sage_db_types::framing::Refusal::Stopped(stop),
+                ));
+            }
+            Err(other) => {
+                discarded += 1;
+                last_discard = Some(other);
+                continue;
+            }
+        };
+        if !checkpoint_binds(&decoded, version, digests) {
+            discarded += 1;
+            continue;
+        }
+        match &best {
+            Some(current) if current.version >= decoded.version => {}
+            _ => best = Some(decoded),
+        }
+    }
+
+    match best {
+        Some(checkpoint) => Ok(Ok(SelectedCheckpoint {
+            checkpoint,
+            candidates,
+            discarded,
+        })),
+        None => Ok(Err(CheckpointUnavailable::Discarded(last_discard.unwrap_or(
+            CheckpointError::Format(sage_db_types::framing::FormatError::Corrupt(
+                sage_db_types::framing::CorruptReason::CheckpointStructure,
+            )),
+        )))),
+    }
+}
+
+/// Whether a stop this attempt received should surface as a stop rather than as a discard.
+///
+/// Kept explicit so a future scheduler that cancels an open does not mistake the discard path for
+/// a successful "no checkpoint" and start a long replay.
+#[must_use]
+pub fn is_stop(error: &OpenRefusal) -> Option<ControlStop> {
+    match error {
+        OpenRefusal::Refused(sage_db_types::framing::Refusal::Stopped(stop)) => Some(*stop),
+        _ => None,
+    }
+}
+
+/// The projection the replay pass starts from.
+///
+/// `chain_digest` is the tip the checkpoint binds to; replay continues the chain link from it,
+/// which is what keeps a projection from hiding a forged predecessor.
+pub struct ReplayStart<'a> {
+    /// The KB the projection describes.
+    pub kb_uuid: KbUuid,
+    /// Last version the projection already covers.
+    pub version: u64,
+    /// `chain_digest` of the manifest at `version`.
+    pub chain_digest: [u8; 32],
+    /// Canonical event images for every live record at `version`.
+    pub events: &'a [Vec<u8>],
+    /// Committed request outcomes at `version`, ascending by key.
+    pub outcomes: &'a [RequestOutcomeEvent],
+    /// Committed import sessions at `version`, ascending by id.
+    pub imports: &'a [ImportSessionRecord],
+    /// Id-space high-water marks at `version`, ascending by space.
+    pub watermarks: &'a [Watermark],
+}
+
+/// Build a fold from a checkpoint projection.
+///
+/// Population goes through `apply_owning`, the one insertion path commit and replay share, so
+/// revision continuity is checked on records that never appear in this attempt's tail.
+///
+/// # Errors
+///
+/// [`OpenRefusal`]: an image the registered dispatcher refuses means the projection disagrees with
+/// the format, which is a discard-worthy condition the caller resolves by replaying from Genesis.
+pub fn fold_from_checkpoint(
+    start: &ReplayStart<'_>,
+    limits: &Limits,
+    ledger: &mut dyn LeaseLedger,
+) -> Result<crate::fold::StateFold, OpenRefusal> {
+    use sage_db_types::framing::Refusal;
+
+    let mut fold = crate::fold::StateFold::new();
+    let mut actions: Vec<crate::fold::FoldEvent> = Vec::new();
+    actions
+        .try_reserve_exact(start.events.len() + start.outcomes.len() + start.imports.len())
+        .map_err(|_| {
+            OpenRefusal::Refused(Refusal::Allocation {
+                requested: start.events.len() * core::mem::size_of::<crate::fold::FoldEvent>(),
+            })
+        })?;
+
+    for image in start.events {
+        ledger
+            .try_charge_entries(1)
+            .map_err(|e| OpenRefusal::Refused(Refusal::Budget(e)))?;
+        ledger
+            .checkpoint()
+            .map_err(|s| OpenRefusal::Refused(Refusal::Stopped(s)))?;
+        dispatch_image(image, &mut actions, limits, ledger)?;
+    }
+    for outcome in start.outcomes {
+        actions.push(crate::fold::FoldEvent::Outcome(outcome.clone()));
+    }
+    for import in start.imports {
+        actions.push(crate::fold::FoldEvent::ImportSession(import.clone()));
+    }
+    for watermark in start.watermarks {
+        actions.push(crate::fold::FoldEvent::IdAllocation(
+            sage_db_types::persist::IdAllocationEvent {
+                allocation: *watermark,
+                // A projection records the mark, not the authorisation that produced it; an
+                // invented reason would be a fact the log never contained.
+                reason: None,
+                extensions: sage_db_types::persist::Extensions::new(),
+            },
+        ));
+    }
+
+    let version = crate::fold::FoldedVersion {
+        version: start.version,
+        // A projection has no single transaction. History framing never comes from a checkpoint,
+        // so an all-zero id is unambiguous rather than a fabricated fact.
+        tx_id: [0u8; 16],
+        event_count: 0,
+        rules_profile: 0,
+        rules_digest: [0u8; 32],
+    };
+    match fold.apply_owning(version, start.kb_uuid, actions, ledger) {
+        crate::fold::FoldOutcome::Ok(()) => Ok(fold),
+        crate::fold::FoldOutcome::Refused(refusal) => Err(OpenRefusal::Refused(refusal)),
+        crate::fold::FoldOutcome::Defect(defect) => Err(crate::open::fold_failure(defect)),
+    }
+}
+
+/// Dispatch one canonical event image into fold actions.
+///
+/// The same `read_dispatched` + `push_payload_actions` pair the replay loop uses, so a checkpoint
+/// cannot introduce a second interpretation of an event.
+fn dispatch_image(
+    image: &[u8],
+    actions: &mut Vec<crate::fold::FoldEvent>,
+    limits: &Limits,
+    ledger: &mut dyn LeaseLedger,
+) -> Result<(), OpenRefusal> {
+    use sage_db_types::framing::FormatOutcome;
+
+    let mut reader = sage_db_format::wire::Reader::new(image);
+    let payload = match sage_db_format::dispatch::read_dispatched(&mut reader, ledger) {
+        FormatOutcome::Ok(sage_db_format::dispatch::DispatchedEvent::Record { payload, .. }) => {
+            payload
+        }
+        FormatOutcome::Ok(sage_db_format::dispatch::DispatchedEvent::Validated { family, .. }) => {
+            return Err(OpenRefusal::Unsupported(
+                crate::open::UnsupportedReason::UnmaterializedEventFamily(family),
+            ));
+        }
+        FormatOutcome::Format(error) => return Err(OpenRefusal::Format(error)),
+        FormatOutcome::Refused(refusal) => return Err(OpenRefusal::Refused(refusal)),
+    };
+    let _ = limits;
+    crate::handle::push_payload_actions(payload, actions, ledger).map_err(OpenRefusal::Refused)
+}
+
+/// The current-set entries a projection stands for, for the state-digest check.
+///
+/// Rebuilt by projecting each stored image through the same `project_event` the replay loop uses,
+/// so the set that reaches `state_digest` is produced by the one projection implementation.
+pub fn entries_from_checkpoint(
+    start: &ReplayStart<'_>,
+    ledger: &mut dyn LeaseLedger,
+) -> Result<Vec<StateEntry>, OpenRefusal> {
+    use sage_db_types::framing::FormatOutcome;
+
+    let mut entries: Vec<StateEntry> = Vec::new();
+    for image in start.events {
+        ledger
+            .try_charge_entries(1)
+            .map_err(|e| OpenRefusal::Refused(sage_db_types::framing::Refusal::Budget(e)))?;
+        let mut reader = sage_db_format::wire::Reader::new(image);
+        let tag = reader
+            .u16()
+            .map_err(|_| OpenRefusal::Unsupported(crate::open::UnsupportedReason::FileKind))?;
+        // The projection reads the field stream, so skip the rest of the 6-byte event header.
+        reader
+            .u16()
+            .map_err(|_| OpenRefusal::Unsupported(crate::open::UnsupportedReason::FileKind))?;
+        reader
+            .u16()
+            .map_err(|_| OpenRefusal::Unsupported(crate::open::UnsupportedReason::FileKind))?;
+        let fields = match sage_db_format::event::read_event(
+            &mut sage_db_format::wire::Reader::new(image),
+            ledger,
+        ) {
+            Ok(event) => event.fields().to_vec(),
+            Err(error) => return Err(crate::open::from_read_error(error)),
+        };
+        match sage_db_format::projection::project_event(tag, &fields, &mut entries, ledger) {
+            FormatOutcome::Ok(_) => {}
+            FormatOutcome::Format(error) => return Err(OpenRefusal::Format(error)),
+            FormatOutcome::Refused(refusal) => return Err(OpenRefusal::Refused(refusal)),
+        }
+    }
+    Ok(entries)
+}

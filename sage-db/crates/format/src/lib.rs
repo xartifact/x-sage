@@ -16,6 +16,7 @@
 
 pub mod assertion;
 pub mod bookkeeping;
+pub mod checkpoint;
 pub mod claim;
 pub mod collection;
 pub mod current;

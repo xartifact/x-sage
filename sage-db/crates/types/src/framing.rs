@@ -220,6 +220,12 @@ pub enum CorruptReason {
     PathName(u16),
     /// A transaction id disagreed with the name that referenced it.
     TxIdMismatch,
+    /// A checkpoint payload was not a legal checkpoint.
+    ///
+    /// Its own reason because every other variant describes a manifest or transaction
+    /// defect, and pointing an operator at the wrong file is worse than saying less.
+    /// A checkpoint is never authoritative: this verdict means "discard it and replay".
+    CheckpointStructure,
 }
 
 /// Which genesis shape rule a `version == 1` transaction broke.

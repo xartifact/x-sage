@@ -84,6 +84,33 @@ impl Id128 {
     }
 }
 
+/// Parse 32 lowercase hex characters into an [`Id128`], or `None` when the text is not one.
+///
+/// The inverse of [`encode_id128`], and deliberately strict: uppercase or a short string is `None`
+/// rather than a partially-decoded id, because a wrong id would address the wrong record.
+#[must_use]
+pub fn parse_id128(text: &str) -> Option<Id128> {
+    if text.len() != 32 {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = [0u8; 16];
+    for (index, slot) in out.iter_mut().enumerate() {
+        let high = hex_value(bytes[index * 2])?;
+        let low = hex_value(bytes[index * 2 + 1])?;
+        *slot = (high << 4) | low;
+    }
+    Some(Id128::from_bytes(out))
+}
+
+const fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        _ => None,
+    }
+}
+
 /// Render 16 bytes as 32 lowercase hex characters, without allocating a `String` from `format!`
 /// in a hot path.
 #[must_use]
@@ -147,6 +174,8 @@ pub enum StagingKind {
     Manifest,
     /// Staged `CURRENT` bytes.
     Current,
+    /// Staged checkpoint payload.
+    Checkpoint,
 }
 
 impl StagingKind {
@@ -158,6 +187,7 @@ impl StagingKind {
             Self::Tx => "tx",
             Self::Manifest => "manifest",
             Self::Current => "current",
+            Self::Checkpoint => "checkpoint",
         }
     }
 }
@@ -427,7 +457,7 @@ pub fn classify_walked(name: &str) -> WalkedName<'_> {
     }
     if let Some(rest) = name.strip_suffix(".part")
         && let Some((kind, id)) = rest.split_once('-')
-        && matches!(kind, "blob" | "tx" | "manifest" | "current")
+        && matches!(kind, "blob" | "tx" | "manifest" | "current" | "checkpoint")
         && is_hex32(id)
     {
         return WalkedName::Staging { kind };
@@ -464,7 +494,7 @@ fn validate_staging_name(name: &str) -> bool {
     let Some((kind, id)) = rest.split_once('-') else {
         return false;
     };
-    matches!(kind, "blob" | "tx" | "manifest" | "current") && is_hex32(id)
+    matches!(kind, "blob" | "tx" | "manifest" | "current" | "checkpoint") && is_hex32(id)
 }
 
 fn validate_blob_name(name: &str) -> bool {

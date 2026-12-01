@@ -19,6 +19,7 @@
 #![deny(missing_docs)]
 
 pub mod backup;
+pub mod checkpoint;
 pub mod commit;
 pub mod fold;
 pub mod fs;

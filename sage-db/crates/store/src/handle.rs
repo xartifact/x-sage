@@ -504,7 +504,7 @@ impl<F: FileSystem> Store<F> {
             let observed =
                 crate::open::observe_root(&self.fs, &self.root, &self.families, limits, ledger)?;
             self.check_observed_identity(&observed)?;
-            replay_into_fold(&self.fs, &self.families, &observed.chain, limits, ledger)?;
+            replay_into_fold(&self.fs, &self.families, &observed.chain, None, limits, ledger)?;
             Ok(())
         })();
         if let Err(error) = &result {
@@ -572,7 +572,7 @@ impl<F: FileSystem> Store<F> {
                 crate::open::observe_root(&self.fs, &self.root, &self.families, limits, ledger)?;
             self.check_observed_identity(&observed)?;
             let (fold, current_set, history_frames) =
-                replay_into_fold(&self.fs, &self.families, &observed.chain, limits, ledger)?;
+                replay_into_fold(&self.fs, &self.families, &observed.chain, None, limits, ledger)?;
             observed.referenced_blobs = committed_blob_union(&fold, ledger)?;
             self.publish_materialized(fold, current_set, &observed, history_frames, ledger)?;
             Ok::<_, OpenRefusal>(observed)
@@ -1924,7 +1924,7 @@ impl sage_db_types::framing::BlobRefSink for RefSink<'_> {
     }
 }
 
-fn push_payload_actions(
+pub(crate) fn push_payload_actions(
     payload: sage_db_format::dispatch::DispatchedPayload,
     actions: &mut Vec<crate::fold::FoldEvent>,
     ledger: &mut dyn SharedLedger,
@@ -2701,6 +2701,66 @@ pub fn genesis_candidate_with_profile(
 }
 
 // ---------------------------------------------------------------------------
+// Checkpoint-assisted open
+// ---------------------------------------------------------------------------
+
+/// A checkpoint that bound to the observed chain, ready to feed the replay pass.
+///
+/// Held by value because the replay pass borrows its vectors; `as_replay_start` borrows them back
+/// for the duration of one call.
+struct SelectedStart {
+    checkpoint: sage_db_format::checkpoint::Checkpoint,
+}
+
+impl SelectedStart {
+    fn as_replay_start(&self) -> crate::checkpoint::ReplayStart<'_> {
+        crate::checkpoint::ReplayStart {
+            kb_uuid: self.checkpoint.kb_uuid,
+            version: self.checkpoint.version,
+            chain_digest: self.checkpoint.digests.chain,
+            events: &self.checkpoint.events,
+            outcomes: &self.checkpoint.outcomes,
+            imports: &self.checkpoint.imports,
+            watermarks: &self.checkpoint.watermarks,
+        }
+    }
+}
+
+/// Select the newest checkpoint binding to CURRENT, or `None` when there is none.
+///
+/// Every failure mode here is a fallback, not an open failure: an absent, stale, damaged or
+/// unreadable projection only means "replay from Genesis", which is exactly what the store did
+/// before checkpoints existed. Only a ledger refusal or a caller stop propagates, because those
+/// describe this attempt rather than the data.
+fn select_checkpoint_start<F: FileSystem>(
+    fs: &F,
+    root: &F::Dir,
+    observed: &crate::open::ObservedRoot,
+    limits: &Limits,
+    ledger: &mut dyn crate::lease::LeaseLedger,
+) -> Result<Option<SelectedStart>, crate::open::OpenRefusal> {
+    let tip = match observed.chain.first() {
+        Some(tip) => tip,
+        None => return Ok(None),
+    };
+    let digests = sage_db_format::checkpoint::CheckpointDigests {
+        state: tip.state_digest,
+        graph: tip.graph_digest,
+        bookkeeping: tip.bookkeeping_digest,
+        chain: tip.chain_digest,
+    };
+    // Only a projection at the tip saves the whole replay. An older one would still have to
+    // replay everything after it, and choosing it would make the pass depend on which
+    // checkpoints happen to exist.
+    match crate::checkpoint::select(fs, root, tip.version, &digests, limits, ledger)? {
+        Ok(selected) => Ok(Some(SelectedStart {
+            checkpoint: selected.checkpoint,
+        })),
+        Err(_) => Ok(None),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // P1-5: replay, sync and resolution for an existing root
 // ---------------------------------------------------------------------------
 
@@ -2723,9 +2783,20 @@ pub(crate) fn resolve_observed<F: FileSystem>(
     let kb_uuid = observed.current.kb_uuid;
     let mut store = Store::open_reopening(fs, root, families, lock, kb_uuid);
 
+    // A checkpoint lets the pass start at a later version instead of Genesis. Selection is
+    // opportunistic and never authoritative: a stale, damaged or absent projection falls back to
+    // the full replay below, because the log is what proves the state either way.
+    let start = select_checkpoint_start(&store.fs, &store.root, &observed, limits, ledger)?;
+
     // Replay into a fold first: failure BEFORE materialization completes offers no handle and no view at all.
-    let (fold, current_set, history_frames) =
-        replay_into_fold(&store.fs, &store.families, &observed.chain, limits, ledger)?;
+    let (fold, current_set, history_frames) = replay_into_fold(
+        &store.fs,
+        &store.families,
+        &observed.chain,
+        start.as_ref().map(SelectedStart::as_replay_start),
+        limits,
+        ledger,
+    )?;
     let mut observed = observed;
     observed.referenced_blobs = committed_blob_union(&fold, ledger)?;
     store.publish_materialized(fold, current_set, &observed, history_frames, ledger)?;
@@ -2781,6 +2852,7 @@ fn replay_into_fold<F: FileSystem>(
     fs: &F,
     families: &crate::commit::Families<F>,
     chain: &[crate::open::ChainRow],
+    start: Option<crate::checkpoint::ReplayStart<'_>>,
     limits: &Limits,
     ledger: &mut dyn crate::lease::LeaseLedger,
 ) -> Result<
@@ -2798,18 +2870,61 @@ fn replay_into_fold<F: FileSystem>(
         .first()
         .ok_or(OpenRefusal::InvalidObservation)?
         .version;
-    let mut fold = crate::fold::StateFold::new();
-    let mut previous_chain = [0u8; 32];
+
+    // A checkpoint lets the pass begin at one version instead of Genesis. Everything from that
+    // version forward is still replayed and every tail digest is still recomputed against its
+    // manifest, so the projection removes work without removing a check.
+    let mut fold = match start.as_ref() {
+        Some(start) => crate::checkpoint::fold_from_checkpoint(start, limits, ledger)?,
+        None => crate::fold::StateFold::new(),
+    };
+    let mut previous_chain = match start.as_ref() {
+        Some(start) => start.chain_digest,
+        None => [0u8; 32],
+    };
     let mut history_frames = None;
     let mut tx_buf: Vec<u8> = Vec::new();
     // The canonical current set, merged per version with the same kind+key / latest semantics commit uses.
-    let mut current_set: Vec<StateEntry> = Vec::new();
+    let mut current_set: Vec<StateEntry> = match start.as_ref() {
+        Some(start) => crate::checkpoint::entries_from_checkpoint(start, ledger)?,
+        None => Vec::new(),
+    };
     // One version's freshly projected entries, merged then dropped.
     let mut version_entries: Vec<StateEntry> = Vec::new();
     // Canonical references carried by THIS version's committed events, admitted through the pass's own ledger.
     let mut version_refs: Vec<([u8; 32], u64)> = Vec::new();
 
-    for row in chain.iter().rev() {
+    // Versions the projection already covers still get their history framing, because a
+    // historical read is served from that frame chain and it must stay unbroken. Building a
+    // frame costs one envelope parse and an event walk; it does NOT recompute the state, graph or
+    // bookkeeping digests, and it does not dispatch payloads — which is the whole saving.
+    let start_after = start.as_ref().map(|start| start.version).unwrap_or(0);
+    for row in chain.iter().rev().filter(|row| row.version <= start_after) {
+        crate::open::read_whole_strict(
+            fs,
+            &families.transactions,
+            row.tx_name,
+            &mut tx_buf,
+            limits.max_tx_file_bytes,
+            ledger,
+        )?;
+        // The transaction id is the `<tid>` the file name already carries; `read_envelope`
+        // validated the header against it when this version was committed.
+        let tid = match row.tx_name {
+            crate::names::EntryName::Transaction(id) => *id.as_bytes(),
+            _ => return Err(OpenRefusal::Corrupt(CorruptReason::TxFileHashMismatch)),
+        };
+        history_frames = Some(crate::history::HistoryFrame::from_image(
+            row.version,
+            tid,
+            &tx_buf,
+            history_frames,
+            limits,
+            ledger,
+        )?);
+    }
+
+    for row in chain.iter().rev().filter(|row| row.version > start_after) {
         // CORRECTION 1: the manifest NAMES the exact transaction. Read that named file; never enumerate the family to
         // rediscover which committed content belongs to this version.
         let tx_name = row.tx_name;
@@ -3156,7 +3271,7 @@ pub(crate) fn backup_blob_union<F: FileSystem>(
     limits: &Limits,
     ledger: &mut dyn crate::lease::LeaseLedger,
 ) -> Result<Vec<[u8; 32]>, crate::open::OpenRefusal> {
-    let (fold, _current, _history) = replay_into_fold(fs, families, chain, limits, ledger)?;
+    let (fold, _current, _history) = replay_into_fold(fs, families, chain, None, limits, ledger)?;
     committed_blob_union(&fold, ledger)
 }
 
