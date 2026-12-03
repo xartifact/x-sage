@@ -115,6 +115,12 @@ pub struct Checkpoint {
     pub imports: Vec<ImportSessionRecord>,
     /// Id-space high-water marks, ascending by space.
     pub watermarks: Vec<Watermark>,
+    /// Every blob the chain's committed events reference, ascending by digest.
+    ///
+    /// Carried because the open path derives the durability set from the fold's committed blob
+    /// union: a projection that restored records without it would leave every referenced blob
+    /// looking unreferenced, and a read of any record body would fail as `NotReferenced`.
+    pub blobs: Vec<[u8; 32]>,
 }
 
 fn corrupt() -> CheckpointError {
@@ -210,6 +216,11 @@ pub fn encode_checkpoint(
             .ok_or_else(corrupt)?;
     }
     total = total.checked_add(4).ok_or_else(corrupt)?;
+    for _ in &checkpoint.blobs {
+        ledger.checkpoint()?;
+        total = total.checked_add(32).ok_or_else(corrupt)?;
+    }
+    total = total.checked_add(4).ok_or_else(corrupt)?;
     for _ in &checkpoint.watermarks {
         ledger.checkpoint()?;
         total = total.checked_add(2 + 16).ok_or_else(corrupt)?;
@@ -257,6 +268,11 @@ fn write_all(writer: &mut Writer<'_>, checkpoint: &Checkpoint) -> Result<(), Che
         // Same reasoning as the outcome codec: `audit`/`extensions` are canonical state, and
         // re-using the registered reader/writer pair keeps one encoding of an import row.
         crate::natural::write_import_bookkeeping(writer, import).map_err(write_error)?;
+    }
+
+    writer.count(checkpoint.blobs.len()).map_err(write_error)?;
+    for digest in &checkpoint.blobs {
+        writer.bytes(digest).map_err(write_error)?;
     }
 
     writer
@@ -359,6 +375,25 @@ pub fn decode_checkpoint(
         imports.push(import);
     }
 
+    let blob_count = reader.count(u32::MAX).map_err(read_error)? as usize;
+    let mut blobs = Vec::new();
+    blobs
+        .try_reserve_exact(blob_count)
+        .map_err(|_| CheckpointError::Allocation {
+            requested: blob_count.saturating_mul(32),
+        })?;
+    let mut previous_blob: Option<[u8; 32]> = None;
+    for _ in 0..blob_count {
+        ledger.checkpoint()?;
+        let digest = reader.digest32().map_err(read_error)?;
+        // Ascending and unique, so the projection has exactly one encoding per set.
+        if previous_blob.is_some_and(|prev| prev >= digest) {
+            return Err(corrupt());
+        }
+        previous_blob = Some(digest);
+        blobs.push(digest);
+    }
+
     let watermark_count = reader.count(MAX_ID_SPACES).map_err(read_error)? as usize;
     let mut watermarks = Vec::new();
     watermarks
@@ -388,6 +423,7 @@ pub fn decode_checkpoint(
         outcomes,
         imports,
         watermarks,
+        blobs,
     })
 }
 
@@ -439,6 +475,7 @@ mod tests {
             outcomes: vec![],
             imports: vec![],
             watermarks: vec![],
+            blobs: vec![[0x11; 32], [0x22; 32]],
         }
     }
 

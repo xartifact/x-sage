@@ -224,6 +224,7 @@ fn a_stale_checkpoint_is_discarded_and_replay_is_unchanged() {
         outcomes: Vec::new(),
         imports: Vec::new(),
         watermarks: Vec::new(),
+        blobs: Vec::new(),
     };
     let mut out = Vec::new();
     sage_db_format::checkpoint::encode_checkpoint(&stale, &mut out, 4096, 1 << 20, &mut ledger)
@@ -270,6 +271,7 @@ fn a_matching_checkpoint_opens_to_the_same_state() {
         outcomes: Vec::new(),
         imports: Vec::new(),
         watermarks: Vec::new(),
+        blobs: Vec::new(),
     };
     let mut out = Vec::new();
     sage_db_format::checkpoint::encode_checkpoint(&unusable, &mut out, 4096, 1 << 20, &mut ledger)

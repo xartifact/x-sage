@@ -1347,6 +1347,98 @@ impl StateFold {
         FoldOutcome::Ok(())
     }
 
+    /// Record the committed blob union a snapshot established.
+    ///
+    /// A projection restores records but cannot re-derive which blobs the chain referenced — that
+    /// set comes from events the projection does not carry. Without this the open path computes an
+    /// empty union and every record body read fails as `NotReferenced`.
+    ///
+    /// # Errors
+    ///
+    /// Budget/stop refusals.
+    pub fn seed_blobs(
+        &mut self,
+        blobs: &[([u8; 32], u64)],
+        ledger: &mut dyn crate::lease::LeaseLedger,
+    ) -> FoldOutcome<()> {
+        if let Err(refusal) = reserve_table(&mut self.blobs, blobs.len(), ledger) {
+            return FoldOutcome::Refused(refusal);
+        }
+        for entry in blobs {
+            if let Err(refusal) = insert_sorted(&mut self.blobs, entry.0, entry.1, ledger) {
+                return FoldOutcome::Refused(refusal);
+            }
+        }
+        FoldOutcome::Ok(())
+    }
+
+    /// Load a fold from a verified snapshot of current records.
+    ///
+    /// ## Why this bypasses the continuity check
+    ///
+    /// `insert_record` requires a creation at revision 1 and every later revision to advance by
+    /// exactly one, because that is what makes a *replay* of a chain self-checking. A checkpoint
+    /// holds only current revisions — a record at revision 5 arrives with no revision 4 behind it
+    /// — so the same path would reject a projection that is perfectly correct.
+    ///
+    /// The check is not weakened: it still governs every commit and every replay. What changes is
+    /// the *provenance* of the base. A caller may use this only for a record set whose
+    /// `state_digest` it has already verified against a manifest, which means the set is exactly
+    /// what the chain said it was; the continuity property was established when those revisions
+    /// were originally committed, not here.
+    ///
+    /// # Errors
+    ///
+    /// Budget/stop refusals, or a defect when two records claim the same identity.
+    pub fn seed_from_snapshot(
+        &mut self,
+        records: Vec<FoldedRecord>,
+        kb_uuid: KbUuid,
+        ledger: &mut dyn crate::lease::LeaseLedger,
+    ) -> FoldOutcome<()> {
+        // `insert_sorted` assumes capacity was reserved by its caller, so reserve both tables for
+        // the whole batch before the first insertion rather than growing mid-pass.
+        if let Err(refusal) = reserve_table(&mut self.revisions, records.len(), ledger) {
+            return FoldOutcome::Refused(refusal);
+        }
+        if let Err(refusal) = reserve_table(&mut self.current, records.len(), ledger) {
+            return FoldOutcome::Refused(refusal);
+        }
+        for record in records {
+            let identity = match record.identity(ledger) {
+                Ok(identity) => identity,
+                Err(refusal) => return FoldOutcome::Refused(refusal),
+            };
+            let revision = record.revision().get();
+            let shared = match SharedRecord::new(record, ledger) {
+                FoldOutcome::Ok(shared) => shared,
+                FoldOutcome::Refused(refusal) => return FoldOutcome::Refused(refusal),
+                FoldOutcome::Defect(defect) => return FoldOutcome::Defect(defect),
+            };
+            if let Err(refusal) =
+                insert_sorted(&mut self.revisions, (identity.clone(), revision), shared, ledger)
+            {
+                return FoldOutcome::Refused(refusal);
+            }
+            match self.current.binary_search_by(|(id, _)| id.cmp(&identity)) {
+                Ok(at) => self.current[at].1 = revision,
+                Err(at) => {
+                    let needed = self.current.len() + 1;
+                    if let Err(refusal) = reserve_table(&mut self.current, needed, ledger) {
+                        return FoldOutcome::Refused(refusal);
+                    }
+                    let key = match copy_identity(&identity, ledger) {
+                        Ok(key) => key,
+                        Err(refusal) => return FoldOutcome::Refused(refusal),
+                    };
+                    self.current.insert(at, (key, revision));
+                }
+            }
+        }
+        self.kb_uuid = Some(kb_uuid);
+        FoldOutcome::Ok(())
+    }
+
     /// Insert one record revision and make it current.
     ///
     /// # Errors

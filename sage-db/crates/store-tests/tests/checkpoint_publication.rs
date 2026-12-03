@@ -163,8 +163,8 @@ fn a_commit_at_an_eligible_version_publishes_a_checkpoint() {
     )
     .expect("bootstrap");
 
-    // The default policy is one checkpoint per 64 versions; the interval is lowered here so the
-    // test does not have to write 64 commits to reach one.
+    // The policy measures a distance from the last projection, so the first eligible commit
+    // publishes immediately and every window is exactly `interval` wide.
     store.set_checkpoint_policy(PublishPolicy { interval: 2 });
 
     for version in 2..=4u64 {
@@ -180,11 +180,12 @@ fn a_commit_at_an_eligible_version_publishes_a_checkpoint() {
         "publication must not have failed: {refusal:?}"
     );
 
-    // Versions 2 and 4 are due; version 3 is not.
+    // No projection exists at bootstrap, so version 2 publishes; version 3 is one version later
+    // and is not due; version 4 is two later and is.
     assert_eq!(
         checkpoint_count(&fs, path),
         2,
-        "a checkpoint per eligible commit, and none for the others"
+        "one projection for the first commit and one more after the interval, none between"
     );
 
     // The published projections must not stop the root from opening, and the open must select the

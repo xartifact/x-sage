@@ -220,6 +220,11 @@ pub struct Store<F: FileSystem> {
     checkpoint_policy: crate::checkpoint::PublishPolicy,
     /// Version the replay began at: the last checkpoint it accepted, or 1.
     replay_start: Option<u64>,
+    /// Version of the newest checkpoint this handle published or observed.
+    ///
+    /// The policy measures a distance from it rather than testing divisibility, so this is what
+    /// makes the first commit eligible and every window exactly `interval` wide.
+    last_checkpoint_version: Option<u64>,
     /// Why the most recent publication attempt failed, if it did.
     ///
     /// Publication is best-effort, which must not mean unexplainable: a missing accelerator with
@@ -294,6 +299,7 @@ impl<F: FileSystem> Store<F> {
             checkpoint_policy: crate::checkpoint::PublishPolicy::DEFAULT,
             last_checkpoint_refusal: None,
             replay_start: None,
+            last_checkpoint_version: None,
         }
     }
 
@@ -367,6 +373,7 @@ impl<F: FileSystem> Store<F> {
             checkpoint_policy: crate::checkpoint::PublishPolicy::DEFAULT,
             last_checkpoint_refusal: None,
             replay_start: None,
+            last_checkpoint_version: None,
         })
     }
 
@@ -1551,7 +1558,7 @@ impl<F: FileSystem> Store<F> {
                 // A checkpoint is an accelerator, so its publication is best-effort and happens
                 // AFTER the commit is durable: a failure here must not turn a committed write into
                 // a reported failure, and the next eligible commit will try again.
-                if self.checkpoint_policy.is_due(version) {
+                if self.checkpoint_policy.is_due(version, self.last_checkpoint_version) {
                     let digests = sage_db_format::checkpoint::CheckpointDigests {
                         state: facts.state_digest,
                         graph: facts.graph_digest,
@@ -1569,6 +1576,9 @@ impl<F: FileSystem> Store<F> {
                         limits,
                         ledger,
                     );
+                    if published.is_ok() {
+                        self.last_checkpoint_version = Some(version);
+                    }
                     if let Err(refusal) = &published {
                         // Best-effort by design, but silent: the reason is recorded so an operator
                         // can see why the accelerator is missing instead of guessing.
@@ -2870,6 +2880,7 @@ impl SelectedStart {
             outcomes: &self.checkpoint.outcomes,
             imports: &self.checkpoint.imports,
             watermarks: &self.checkpoint.watermarks,
+            blobs: &self.checkpoint.blobs,
         }
     }
 }
@@ -2941,6 +2952,10 @@ pub(crate) fn resolve_observed<F: FileSystem>(
         Some(start) => start.checkpoint.version.saturating_add(1),
         None => 1,
     });
+    // The projection the open used is the newest one this handle knows about. Without this every
+    // restart would publish another checkpoint immediately, because the policy would see "none
+    // published yet" on a disk that already holds one.
+    store.last_checkpoint_version = start.as_ref().map(|start| start.checkpoint.version);
 
     // Replay into a fold first: failure BEFORE materialization completes offers no handle and no view at all.
     let (fold, current_set, history_frames) = replay_into_fold(
@@ -3081,7 +3096,7 @@ fn replay_into_fold<F: FileSystem>(
     // version forward is still replayed and every tail digest is still recomputed against its
     // manifest, so the projection removes work without removing a check.
     let mut fold = match start.as_ref() {
-        Some(start) => crate::checkpoint::fold_from_checkpoint(start, limits, ledger)?,
+        Some(start) => crate::checkpoint::fold_from_checkpoint(fs, families, start, limits, ledger)?,
         None => crate::fold::StateFold::new(),
     };
     let mut previous_chain = match start.as_ref() {

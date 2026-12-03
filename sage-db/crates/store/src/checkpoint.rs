@@ -94,6 +94,8 @@ pub struct CheckpointSource<'a> {
     pub imports: &'a [ImportSessionRecord],
     /// Id-space high-water marks, ascending by space.
     pub watermarks: &'a [Watermark],
+    /// Every blob the committed events reference, ascending by digest.
+    pub blobs: &'a [[u8; 32]],
 }
 
 fn refusal(error: FsError) -> OpenRefusal {
@@ -133,6 +135,7 @@ pub fn publish<F: FileSystem>(
         outcomes: source.outcomes.to_vec(),
         imports: source.imports.to_vec(),
         watermarks: source.watermarks.to_vec(),
+        blobs: source.blobs.to_vec(),
     };
 
     let mut image = Vec::new();
@@ -387,6 +390,8 @@ pub struct ReplayStart<'a> {
     pub imports: &'a [ImportSessionRecord],
     /// Id-space high-water marks at `version`, ascending by space.
     pub watermarks: &'a [Watermark],
+    /// Every blob the chain's committed events reference, ascending by digest.
+    pub blobs: &'a [[u8; 32]],
 }
 
 /// Build a fold from a checkpoint projection.
@@ -398,7 +403,9 @@ pub struct ReplayStart<'a> {
 ///
 /// [`OpenRefusal`]: an image the registered dispatcher refuses means the projection disagrees with
 /// the format, which is a discard-worthy condition the caller resolves by replaying from Genesis.
-pub fn fold_from_checkpoint(
+pub fn fold_from_checkpoint<F: crate::fs::FileSystem>(
+    fs: &F,
+    families: &crate::commit::Families<F>,
     start: &ReplayStart<'_>,
     limits: &Limits,
     ledger: &mut dyn LeaseLedger,
@@ -406,24 +413,79 @@ pub fn fold_from_checkpoint(
     use sage_db_types::framing::Refusal;
 
     let mut fold = crate::fold::StateFold::new();
-    let mut actions: Vec<crate::fold::FoldEvent> = Vec::new();
-    actions
-        .try_reserve_exact(start.events.len() + start.outcomes.len() + start.imports.len())
-        .map_err(|_| {
-            OpenRefusal::Refused(Refusal::Allocation {
-                requested: start.events.len() * core::mem::size_of::<crate::fold::FoldEvent>(),
-            })
-        })?;
 
+    // Records first, through the snapshot seeder: a projection holds current revisions only, so
+    // the per-revision continuity check that governs replay would reject a correct projection.
+    // `seed_from_snapshot` documents why that is not a weakening — the set it accepts has already
+    // been checked against a manifest's `state_digest`.
+    let mut records: Vec<crate::fold::FoldedRecord> = Vec::with_capacity(start.events.len());
     for image in start.events {
         ledger
             .try_charge_entries(1)
-            .map_err(|e| OpenRefusal::Refused(Refusal::Budget(e)))?;
+            .map_err(|e| OpenRefusal::Refused(sage_db_types::framing::Refusal::Budget(e)))?;
         ledger
             .checkpoint()
-            .map_err(|s| OpenRefusal::Refused(Refusal::Stopped(s)))?;
+            .map_err(|s| OpenRefusal::Refused(sage_db_types::framing::Refusal::Stopped(s)))?;
+        let mut actions: Vec<crate::fold::FoldEvent> = Vec::new();
         dispatch_image(image, &mut actions, limits, ledger)?;
+        for action in actions {
+            match action {
+                crate::fold::FoldEvent::Record(record) => records.push(record),
+                // A projected event is a record by construction; anything else would mean the
+                // checkpoint holds an event no reader emits, which is this build's own defect.
+                _ => {
+                    return Err(OpenRefusal::Unsupported(
+                        crate::open::UnsupportedReason::UnencodableRecordKind,
+                    ));
+                }
+            }
+        }
     }
+    match fold.seed_from_snapshot(records, start.kb_uuid, ledger) {
+        crate::fold::FoldOutcome::Ok(()) => {}
+        crate::fold::FoldOutcome::Refused(refusal) => return Err(OpenRefusal::Refused(refusal)),
+        crate::fold::FoldOutcome::Defect(defect) => {
+            return Err(crate::open::fold_failure(defect));
+        }
+    }
+
+    // The committed blob union. Only the digest is projected; the length each entry also carries
+    // is the file's real size, read from disk rather than invented, because a fabricated zero
+    // would be a fact the log never stated.
+    let mut blobs: Vec<([u8; 32], u64)> = Vec::with_capacity(start.blobs.len());
+    for digest in start.blobs {
+        ledger
+            .try_charge_entries(1)
+            .map_err(|e| OpenRefusal::Refused(sage_db_types::framing::Refusal::Budget(e)))?;
+        let size = match fs.size(&families.blobs, crate::names::EntryName::Blob(*digest)) {
+            Ok(size) => size,
+            Err(error) if error.kind() == crate::fs::FsErrorKind::NotFound => {
+                return Err(OpenRefusal::Corrupt(
+                    crate::open::CorruptReason::MissingBlob,
+                ));
+            }
+            Err(error) => return Err(crate::open::fs_failure(crate::open::OpenStep::Hash, error)),
+        };
+        blobs.push((*digest, size));
+    }
+    match fold.seed_blobs(&blobs, ledger) {
+        crate::fold::FoldOutcome::Ok(()) => {}
+        crate::fold::FoldOutcome::Refused(refusal) => return Err(OpenRefusal::Refused(refusal)),
+        crate::fold::FoldOutcome::Defect(defect) => {
+            return Err(crate::open::fold_failure(defect));
+        }
+    }
+
+    // Bookkeeping goes through `apply_owning`, which is the path commit uses; it carries no
+    // records here, so the continuity check has nothing to reject.
+    let mut actions: Vec<crate::fold::FoldEvent> = Vec::new();
+    actions
+        .try_reserve_exact(start.outcomes.len() + start.imports.len() + start.watermarks.len())
+        .map_err(|_| {
+            OpenRefusal::Refused(sage_db_types::framing::Refusal::Allocation {
+                requested: start.outcomes.len() + start.imports.len() + start.watermarks.len(),
+            })
+        })?;
     for outcome in start.outcomes {
         actions.push(crate::fold::FoldEvent::Outcome(outcome.clone()));
     }
@@ -552,19 +614,40 @@ pub struct PublishPolicy {
 }
 
 impl PublishPolicy {
-    /// The default: one checkpoint per 64 versions.
+    /// The default: one checkpoint per 16 versions.
     ///
-    /// 64 bounds a restore's tail to 64 versions while keeping the projection's cost negligible
-    /// against the commits it covers.
-    pub const DEFAULT: Self = Self { interval: 64 };
+    /// 16 bounds a restore's tail to 16 versions, which is what makes the accelerator visible on a
+    /// knowledge base that takes tens of commits and is then read for a long time. The cost is
+    /// real and measured: a projection is ~5 MB for 1,600 records, so 1,000 commits produce ~0.32
+    /// GB of checkpoints at this interval against ~0.08 GB at 64.
+    ///
+    /// That growth is why nothing prunes them yet: an interval small enough to help is also small
+    /// enough to accumulate, and a GC policy is the next thing this needs rather than something
+    /// this constant can solve.
+    pub const DEFAULT: Self = Self { interval: 16 };
 
     /// Never publish.
     pub const OFF: Self = Self { interval: 0 };
 
-    /// Whether a checkpoint should be written at `version`.
+    /// Whether a checkpoint should be written at `version`, given the last one published.
+    ///
+    /// A distance from the last projection, not `version % interval`. Divisibility looks tidier
+    /// but ties publication to an accident of the version number: a KB at version 1,062 with an
+    /// interval of 16 would wait ten commits for a checkpoint it could have written immediately,
+    /// and a KB that stops writing would never publish one at all. Measuring from the last
+    /// projection makes the first commit eligible and every window exactly `interval` wide.
     #[must_use]
-    pub const fn is_due(&self, version: u64) -> bool {
-        self.interval != 0 && version != 0 && version % self.interval == 0
+    pub const fn is_due(&self, version: u64, last_published: Option<u64>) -> bool {
+        // Version 1 is genesis: nothing is committed to replay before it, so a projection there
+        // would be pure overhead.
+        if self.interval == 0 || version <= 1 {
+            return false;
+        }
+        match last_published {
+            // No projection yet: the first commit that asks is eligible.
+            None => true,
+            Some(last) => version.saturating_sub(last) >= self.interval,
+        }
     }
 }
 
@@ -688,6 +771,12 @@ pub fn publish_for_fold<F: FileSystem>(
         .map(|(space, hwm)| Watermark { space, hwm })
         .collect();
 
+    // The blob union the open path will need on restore, taken from the same fold the records
+    // came from so the two cannot describe different chains.
+    let mut blobs: Vec<[u8; 32]> = fold.blobs().iter().map(|(digest, _)| *digest).collect();
+    blobs.sort_unstable();
+    blobs.dedup();
+
     let source = CheckpointSource {
         kb_uuid,
         version,
@@ -696,6 +785,7 @@ pub fn publish_for_fold<F: FileSystem>(
         outcomes: &outcomes,
         imports: &imports,
         watermarks: &watermarks,
+        blobs: &blobs,
     };
     // The identity follows the version, so a repeated attempt writes the same name and
     // `publish_no_overwrite` reports the existing projection instead of accumulating copies.
