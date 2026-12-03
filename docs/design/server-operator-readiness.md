@@ -6,10 +6,15 @@ and separate read and write readiness. It returns 503 when there is no
 complete readable publication. The write flag reflects the Store fence.
 Individual writes still require their own capability and admission.
 
-Authenticated callers with `Read` can list the listener's one KB with
-`/api/knowledge-bases` and read the active term and authored-edge counts
-with `/api/meta`. The graph browser requests a read token when the list
-requires authentication and keeps it in memory for the browser session.
+Authenticated callers with `Read` can list the one KB each Rust listener owns
+with `/api/knowledge-bases`. The Bun gateway may front several such listeners:
+it lists every configured entry, routes `?kb=<id>` to the matching one, and
+reports per-database readiness on `/api/health`. It never rewrites a listener's
+catalog, so an entry whose slug disagrees with its database fails startup
+instead of serving the wrong store. Active term and authored-edge counts for
+the selected KB are available with `/api/meta`. The graph browser requests a
+read token when the list requires authentication and keeps it in memory for the
+browser session.
 
 `/api/validate` projects active canonical records in the legacy report
 shape. `graph=true` runs the canonical validator under the committed rule

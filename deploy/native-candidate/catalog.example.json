@@ -1,0 +1,33 @@
+{
+  "version": "1",
+  "knowledgeBases": [
+    {
+      "id": "default",
+      "isDefault": true,
+      "url": "http://127.0.0.1:3901",
+      "kbUuid": "77777777777777777777777777777777",
+      "kbSlug": "default",
+      "sourceIdentity": "0000000000000000000000000000000000000000000000000000000000000000",
+      "readTokenFile": "/run/x-sage-credentials/default/read.token",
+      "auxTokenFile": "/run/x-sage-credentials/default/aux.token",
+      "conceptTokenFile": "/run/x-sage-credentials/default/concept.token",
+      "proposeTokenFile": "/run/x-sage-credentials/default/propose.token",
+      "reviewTokenFile": "/run/x-sage-credentials/default/review.token",
+      "projectionDir": "/run/x-sage-projection/default"
+    },
+    {
+      "id": "moying",
+      "isDefault": false,
+      "url": "http://127.0.0.1:3902",
+      "kbUuid": "88888888888888888888888888888888",
+      "kbSlug": "moying",
+      "sourceIdentity": "0000000000000000000000000000000000000000000000000000000000000000",
+      "readTokenFile": "/run/x-sage-credentials/moying/read.token",
+      "auxTokenFile": "/run/x-sage-credentials/moying/aux.token",
+      "conceptTokenFile": "/run/x-sage-credentials/moying/concept.token",
+      "proposeTokenFile": "/run/x-sage-credentials/moying/propose.token",
+      "reviewTokenFile": "/run/x-sage-credentials/moying/review.token",
+      "projectionDir": "/run/x-sage-projection/moying"
+    }
+  ]
+}

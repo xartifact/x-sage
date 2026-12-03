@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
-import type { NativeTermReader } from "@x-sage/service";
+import type { NativeCatalog, NativeTermReader } from "@x-sage/service";
 import { readBuildInfo } from "./build-info.ts";
 import { connectNativeCheckpointStore } from "./native-checkpoint-store.ts";
 import { connectNativeDerivedArtifacts } from "./native-derived-artifacts.ts";
@@ -15,16 +15,50 @@ export interface NativeHealth {
   ok: boolean;
   authority: "sage-db";
   mode: NativeMode;
+  /** True only when every configured database answers at its expected identity. */
   databaseReady: boolean;
+  /** Identity of the default database (the only one in a one-KB deployment). */
   databaseSourceIdentity: string;
+  knowledgeBases: Array<{ id: string; databaseReady: boolean; databaseSourceIdentity: string }>;
 }
 
 export interface NativeStartup {
-  reader: NativeTermReader;
+  catalog: NativeCatalog;
   health(): Promise<NativeHealth>;
 }
 
+/**
+ * One configured database behind the gateway.
+ *
+ * The gateway routes by public id; everything below it is per-database, because
+ * each sage-db process owns exactly one root and one credential set.
+ */
+interface DatabaseSpec {
+  id: string;
+  isDefault: boolean;
+  url: string;
+  kbUuid: string;
+  kbSlug: string;
+  sourceIdentity: string;
+  readTokenFile: string;
+  auxTokenFile: string;
+  conceptTokenFile: string;
+  proposeTokenFile?: string;
+  reviewTokenFile?: string;
+  projectionDir: string;
+}
+
+interface Connected {
+  id: string;
+  isDefault: boolean;
+  name: string;
+  reader: NativeTermReader;
+  sourceIdentity: string;
+  ready(): Promise<void>;
+}
+
 const MAX_PROBE_BODY = 16 * 1024;
+const MAX_CATALOG_BYTES = 64 * 1024;
 
 function required(env: NodeJS.ProcessEnv, key: string): string {
   const value = env[key];
@@ -32,11 +66,10 @@ function required(env: NodeJS.ProcessEnv, key: string): string {
   return value;
 }
 
-function readToken(env: NodeJS.ProcessEnv, key: string): string {
-  const path = required(env, key);
-  if (!isAbsolute(path)) throw new Error(`${key} must be absolute`);
+function readTokenFile(path: string, label: string): string {
+  if (!isAbsolute(path)) throw new Error(`${label} must be absolute`);
   const token = readFileSync(path, "utf8").trim();
-  if (!/^[0-9a-f]{64}$/.test(token)) throw new Error(`${key} contains an invalid credential`);
+  if (!/^[0-9a-f]{64}$/.test(token)) throw new Error(`${label} contains an invalid credential`);
   return token;
 }
 
@@ -83,7 +116,129 @@ export function requireActiveCoverage(reader: NativeTermReader): void {
   if (missing.length > 0) throw new Error(`Native database activation refused, missing ${missing.join(", ")}`);
 }
 
-/** Assemble the Bun product over one explicitly configured loopback database. */
+function field(entry: Record<string, unknown>, key: string, label: string): string {
+  const value = entry[key];
+  if (typeof value !== "string" || value === "") {
+    throw new Error(`Native catalog entry ${label} requires ${key}`);
+  }
+  return value;
+}
+
+function optionalField(entry: Record<string, unknown>, key: string, label: string): string | undefined {
+  const value = entry[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || value === "") {
+    throw new Error(`Native catalog entry ${label} has an invalid ${key}`);
+  }
+  return value;
+}
+
+/**
+ * Read the operator's catalog file, or derive the single database from the flat
+ * environment.
+ *
+ * Both shapes produce the same list, so the connector below has exactly one
+ * code path and a one-KB deployment keeps its existing configuration.
+ * `X_SAGE_DB_CATALOG` is rendered empty by Compose when no catalog is mounted,
+ * so an empty value means the flat shape rather than an error.
+ */
+function loadSpecs(env: NodeJS.ProcessEnv): DatabaseSpec[] {
+  const catalogPath = env.X_SAGE_DB_CATALOG || undefined;
+  if (catalogPath === undefined) return [flatSpec(env)];
+  if (!isAbsolute(catalogPath)) throw new Error("X_SAGE_DB_CATALOG must be absolute");
+  const bytes = readFileSync(catalogPath);
+  if (bytes.byteLength > MAX_CATALOG_BYTES) throw new Error("Native catalog file exceeds its byte limit");
+  const document = record(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+  if (document?.version !== "1" || !Array.isArray(document.knowledgeBases) || document.knowledgeBases.length === 0) {
+    throw new Error("Native catalog requires version 1 and at least one knowledge base");
+  }
+  return document.knowledgeBases.map((raw, index) => {
+    const entry = record(raw);
+    const label = `#${index + 1}`;
+    if (!entry) throw new Error(`Native catalog entry ${label} is not an object`);
+    const id = field(entry, "id", label);
+    if (!/^[a-z0-9][a-z0-9-]*$/.test(id)) throw new Error(`Native catalog entry ${label} has an invalid id`);
+    if (typeof entry.isDefault !== "boolean") throw new Error(`Native catalog entry ${label} requires isDefault`);
+    const proposeTokenFile = optionalField(entry, "proposeTokenFile", label);
+    const reviewTokenFile = optionalField(entry, "reviewTokenFile", label);
+    return {
+      id,
+      isDefault: entry.isDefault,
+      url: field(entry, "url", label),
+      kbUuid: field(entry, "kbUuid", label),
+      kbSlug: field(entry, "kbSlug", label),
+      sourceIdentity: field(entry, "sourceIdentity", label),
+      readTokenFile: field(entry, "readTokenFile", label),
+      auxTokenFile: field(entry, "auxTokenFile", label),
+      conceptTokenFile: field(entry, "conceptTokenFile", label),
+      ...(proposeTokenFile === undefined ? {} : { proposeTokenFile }),
+      ...(reviewTokenFile === undefined ? {} : { reviewTokenFile }),
+      projectionDir: field(entry, "projectionDir", label),
+    } satisfies DatabaseSpec;
+  });
+}
+
+/** The one-KB deployment shape: every database binding comes from its own variable. */
+function flatSpec(env: NodeJS.ProcessEnv): DatabaseSpec {
+  const proposeTokenFile = env.X_SAGE_DB_PROPOSE_TOKEN_FILE;
+  const reviewTokenFile = env.X_SAGE_DB_REVIEW_TOKEN_FILE;
+  return {
+    id: required(env, "X_SAGE_DB_KB_SLUG"),
+    isDefault: true,
+    url: required(env, "X_SAGE_DB_URL"),
+    kbUuid: required(env, "X_SAGE_DB_KB_UUID"),
+    kbSlug: required(env, "X_SAGE_DB_KB_SLUG"),
+    sourceIdentity: required(env, "X_SAGE_DB_SOURCE_IDENTITY"),
+    readTokenFile: required(env, "X_SAGE_DB_READ_TOKEN_FILE"),
+    auxTokenFile: required(env, "X_SAGE_DB_AUX_TOKEN_FILE"),
+    conceptTokenFile: required(env, "X_SAGE_DB_CONCEPT_TOKEN_FILE"),
+    ...(proposeTokenFile === undefined ? {} : { proposeTokenFile }),
+    ...(reviewTokenFile === undefined ? {} : { reviewTokenFile }),
+    projectionDir: required(env, "X_SAGE_DB_PROJECTION_DIR"),
+  };
+}
+
+/** Refuse a catalog whose ids cannot be resolved without guessing. */
+function checkSpecs(specs: readonly DatabaseSpec[]): void {
+  if (new Set(specs.map((spec) => spec.id)).size !== specs.length) {
+    throw new Error("Native catalog repeats a knowledge base id");
+  }
+  if (new Set(specs.map((spec) => spec.kbSlug)).size !== specs.length) {
+    throw new Error("Native catalog repeats a knowledge base slug");
+  }
+  if (specs.filter((spec) => spec.isDefault).length !== 1) {
+    throw new Error("Native catalog requires exactly one default knowledge base");
+  }
+}
+
+async function handshake(
+  spec: DatabaseSpec,
+  target: URL,
+  token: string,
+  expectedCapability: Capability,
+): Promise<void> {
+  const body = await probe(new URL("/sage.v1.SageCommandService/Handshake", target), {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      envelope: {
+        protocolVersion: 1, kbUuid: spec.kbUuid, requestId: randomUUID(), deadlineMs: 4000, readSet: [],
+      },
+    }),
+  });
+  if (body.sourceIdentity !== spec.sourceIdentity || !Array.isArray(body.capabilities) ||
+      body.capabilities.length !== 1 || body.capabilities[0] !== expectedCapability) {
+    throw new Error(`Native database ${spec.id} identity or scoped credential capability disagrees`);
+  }
+}
+
+/**
+ * Assemble the Bun product over every explicitly configured loopback database.
+ *
+ * Credentials are per database and none may repeat across databases: a token
+ * that reads two stores is not scoped, and the gateway would report isolation
+ * it does not have.
+ */
 export async function connectNativeStartup(
   env: NodeJS.ProcessEnv,
   hostname: string,
@@ -98,39 +253,87 @@ export async function connectNativeStartup(
     throw new Error("Native database rehearsal requires a public listener on loopback");
   }
   if (!publicWriteToken) throw new Error("Native database mode requires the Bun public write token");
-  const url = required(env, "X_SAGE_DB_URL");
-  const kbUuid = required(env, "X_SAGE_DB_KB_UUID");
-  const kbSlug = required(env, "X_SAGE_DB_KB_SLUG");
-  const sourceIdentity = required(env, "X_SAGE_DB_SOURCE_IDENTITY");
-  if (!/^[0-9a-f]{64}$/.test(sourceIdentity)) throw new Error("Native database source identity must be lowercase SHA-256");
-  const read = readToken(env, "X_SAGE_DB_READ_TOKEN_FILE");
-  const aux = readToken(env, "X_SAGE_DB_AUX_TOKEN_FILE");
-  const concept = readToken(env, "X_SAGE_DB_CONCEPT_TOKEN_FILE");
-  const proposalFiles = [env.X_SAGE_DB_PROPOSE_TOKEN_FILE, env.X_SAGE_DB_REVIEW_TOKEN_FILE];
-  const proposalCredentials = proposalFiles.some(Boolean) ? {
-    proposalProposeToken: readToken(env, "X_SAGE_DB_PROPOSE_TOKEN_FILE"),
-    proposalReviewToken: readToken(env, "X_SAGE_DB_REVIEW_TOKEN_FILE"),
-  } : undefined;
-  const roles: Array<[string, Capability]> = [[read, "read"], [aux, "write_aux"], [concept, "write_concept"]];
-  if (proposalCredentials) {
-    roles.push([proposalCredentials.proposalProposeToken, "propose"],
-      [proposalCredentials.proposalReviewToken, "review"]);
-  }
-  if (new Set([...roles.map(([token]) => token), publicWriteToken]).size !== roles.length + 1) {
-    throw new Error("The public and private database roles require distinct credentials");
-  }
-  const reader = {
-    ...connectNativeTermReader({
-      url, kbUuid, kbSlug, token: read, writeConceptToken: concept, ...proposalCredentials,
-    }),
-    frontier: connectNativeFrontierDocument({ url, kbUuid, readToken: read, writeToken: aux }),
-    checkpoints: connectNativeCheckpointStore({ url, kbUuid, readToken: read, writeToken: aux }),
-    publishArtifacts: connectNativeDerivedArtifacts(required(env, "X_SAGE_DB_PROJECTION_DIR")),
+  const specs = loadSpecs(env);
+  checkSpecs(specs);
+
+  const owners = new Map<string, string>();
+  const claim = (token: string, owner: string): void => {
+    const previous = owners.get(token);
+    if (previous !== undefined) {
+      throw new Error(`${owner} repeats the credential of ${previous}; the public and private database roles require distinct credentials`);
+    }
+    owners.set(token, owner);
   };
+  claim(publicWriteToken, "the public write token");
+  const verifyCatalogs: Array<() => Promise<void>> = [];
+
+  const connected: Connected[] = [];
+  for (const spec of specs) {
+    if (!/^[0-9a-f]{64}$/.test(spec.sourceIdentity)) {
+      throw new Error(`Native database source identity for ${spec.id} must be lowercase SHA-256`);
+    }
+    const read = readTokenFile(spec.readTokenFile, `${spec.id} X_SAGE_DB_READ_TOKEN_FILE`);
+    const aux = readTokenFile(spec.auxTokenFile, `${spec.id} X_SAGE_DB_AUX_TOKEN_FILE`);
+    const concept = readTokenFile(spec.conceptTokenFile, `${spec.id} X_SAGE_DB_CONCEPT_TOKEN_FILE`);
+    const proposalFiles = [spec.proposeTokenFile, spec.reviewTokenFile];
+    const proposalCredentials = proposalFiles.some(Boolean) ? {
+      proposalProposeToken: readTokenFile(spec.proposeTokenFile!, `${spec.id} X_SAGE_DB_PROPOSE_TOKEN_FILE`),
+      proposalReviewToken: readTokenFile(spec.reviewTokenFile!, `${spec.id} X_SAGE_DB_REVIEW_TOKEN_FILE`),
+    } : undefined;
+    const roles: Array<[string, Capability]> = [[read, "read"], [aux, "write_aux"], [concept, "write_concept"]];
+    if (proposalCredentials) {
+      roles.push([proposalCredentials.proposalProposeToken, "propose"],
+        [proposalCredentials.proposalReviewToken, "review"]);
+    }
+    for (const [token, capability] of roles) claim(token, `the ${capability} credential for ${spec.id}`);
+
+    const reader = {
+      ...connectNativeTermReader({
+        url: spec.url, kbUuid: spec.kbUuid, kbSlug: spec.kbSlug, token: read,
+        writeConceptToken: concept, ...proposalCredentials,
+      }),
+      frontier: connectNativeFrontierDocument({ url: spec.url, kbUuid: spec.kbUuid, readToken: read, writeToken: aux }),
+      checkpoints: connectNativeCheckpointStore({ url: spec.url, kbUuid: spec.kbUuid, readToken: read, writeToken: aux }),
+      publishArtifacts: connectNativeDerivedArtifacts(spec.projectionDir),
+    };
+    const target = new URL(spec.url);
+    connected.push({
+      id: spec.id,
+      isDefault: spec.isDefault,
+      name: spec.kbSlug,
+      reader,
+      sourceIdentity: spec.sourceIdentity,
+      async ready() {
+        const health = await probe(new URL("/api/health", target));
+        if (health.engine !== "sage-db" || health.ok !== true || health.readReady !== true ||
+            health.writeReady !== true || health.sourceIdentity !== spec.sourceIdentity) {
+          throw new Error(`Native database ${spec.id} is not Ready at the expected source identity`);
+        }
+        await Promise.all(roles.map(([token, capability]) => handshake(spec, target, token, capability)));
+      },
+    });
+    verifyCatalogs.push(async () => {
+      // The Rust process names the one KB it owns; the catalog must agree or the
+      // gateway would advertise a slug the database does not serve.
+      const catalog = await probe(new URL("/api/knowledge-bases", target), {
+        headers: { authorization: `Bearer ${read}` },
+      });
+      const entry = Array.isArray(catalog.knowledgeBases) && catalog.knowledgeBases.length === 1
+        ? record(catalog.knowledgeBases[0])
+        : undefined;
+      if (entry?.id !== spec.kbSlug || entry.isDefault !== true || typeof entry.name !== "string") {
+        throw new Error(`Native database startup found a different KB catalog at ${spec.id}`);
+      }
+      const named = connected.find(({ id }) => id === spec.id);
+      if (named) named.name = entry.name;
+    });
+  }
 
   if (mode === "active") {
-    requireActiveCoverage(reader);
-    if (!proposalCredentials) throw new Error("Native database activation requires proposal credentials");
+    for (const { reader } of connected) requireActiveCoverage(reader);
+    if (specs.some((spec) => spec.proposeTokenFile === undefined || spec.reviewTokenFile === undefined)) {
+      throw new Error("Native database activation requires proposal credentials");
+    }
     const build = readBuildInfo(env);
     if (build.commitHash === "unknown" || build.buildRef === "unknown" ||
         build.commitHash !== required(env, "X_SAGE_DB_EXPECTED_BUN_COMMIT") ||
@@ -139,64 +342,35 @@ export async function connectNativeStartup(
     }
   }
 
-  const target = new URL(url);
-  async function ready() {
-    const body = await probe(new URL("/api/health", target));
-    if (body.engine !== "sage-db" || body.ok !== true || body.readReady !== true ||
-        body.writeReady !== true || body.sourceIdentity !== sourceIdentity) {
-      throw new Error("Native database is not Ready at the expected source identity");
-    }
-  }
+  await Promise.all(verifyCatalogs.map((verify) => verify()));
+  await Promise.all(connected.map(({ ready }) => ready()));
 
-  async function handshake(token: string, expectedCapability: Capability) {
-    const body = await probe(new URL("/sage.v1.SageCommandService/Handshake", target), {
-      method: "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-      body: JSON.stringify({
-        envelope: {
-          protocolVersion: 1, kbUuid, requestId: randomUUID(), deadlineMs: 4000, readSet: [],
-        },
-      }),
-    });
-    if (body.sourceIdentity !== sourceIdentity || !Array.isArray(body.capabilities) ||
-        body.capabilities.length !== 1 || body.capabilities[0] !== expectedCapability) {
-      throw new Error("Native database identity or scoped credential capability disagrees");
-    }
-  }
-
-  async function checkRoles() {
-    await Promise.all(roles.map(([token, capability]) => handshake(token, capability)));
-  }
-
-  await ready();
-  await checkRoles();
-  const catalog = await probe(new URL("/api/knowledge-bases", target), {
-    headers: { authorization: `Bearer ${read}` },
-  });
-  const entry = Array.isArray(catalog.knowledgeBases) && catalog.knowledgeBases.length === 1
-    ? record(catalog.knowledgeBases[0])
-    : undefined;
-  if (entry?.id !== kbSlug || entry.isDefault !== true || typeof entry.name !== "string") {
-    throw new Error("Native database startup found a different KB catalog");
-  }
+  const catalog: NativeCatalog = {
+    knowledgeBases: connected.map(({ id, isDefault, name, reader }) => ({ id, isDefault, name, reader })),
+  };
+  const fallback = connected.find(({ isDefault }) => isDefault)!;
 
   return {
-    reader: { ...reader, kbName: entry.name },
+    catalog,
     async health() {
-      let databaseReady = false;
-      try {
-        await ready();
-        await checkRoles();
-        databaseReady = true;
-      } catch {
-        // A failed lookup is observable as an unhealthy Bun service.
-      }
+      const knowledgeBases = await Promise.all(connected.map(async ({ id, sourceIdentity, ready }) => {
+        let databaseReady = false;
+        try {
+          await ready();
+          databaseReady = true;
+        } catch {
+          // A failed lookup is observable as an unhealthy Bun service.
+        }
+        return { id, databaseReady, databaseSourceIdentity: sourceIdentity };
+      }));
+      const databaseReady = knowledgeBases.every((entry) => entry.databaseReady);
       return {
         ok: mode === "active" && databaseReady,
         authority: "sage-db",
         mode,
         databaseReady,
-        databaseSourceIdentity: sourceIdentity,
+        databaseSourceIdentity: fallback.sourceIdentity,
+        knowledgeBases,
       };
     },
   };

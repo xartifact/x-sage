@@ -57,7 +57,7 @@ if (writeToken === undefined && hostname !== "127.0.0.1" && hostname !== "localh
 const app = createApp({
   kbRoot,
   ...(native
-    ? { nativeTermReader: native.reader, nativeHealth: native.health }
+    ? { nativeTermReader: native.catalog, nativeHealth: native.health }
     : { registryPath: process.env.X_SAGE_REGISTRY ?? (process.env.X_SAGE_KB ? undefined : resolve(import.meta.dir, "../../../registry.json")) }),
   ...(corsOrigin === undefined ? {} : { corsOrigin }),
   ...(writeToken === undefined ? {} : { writeToken }),
@@ -68,7 +68,9 @@ const indexHtml = serveWeb ? Bun.file(join(webDist, "index.html")) : null;
 
 console.log("x-sage server");
 console.log(`  api:  ${"/api"} (manifest, concepts, edges, validate, proposals, checkpoints)`);
-console.log(`  kb:   ${kbRoot}`);
+console.log(native
+  ? `  kb:   ${native.catalog.knowledgeBases.map((entry) => `${entry.id}${entry.isDefault ? "*" : ""}`).join(", ")}`
+  : `  kb:   ${kbRoot}`);
 console.log(`  http: http://${hostname}:${port}`);
 console.log(`  web:  ${serveWeb ? webDist : "(not built — run 'bun run build' in apps/viz)"}`);
 console.log(`  auth: ${writeToken === undefined ? "writes open (loopback only)" : "writes require Bearer token"}`);

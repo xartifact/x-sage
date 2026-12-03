@@ -58,6 +58,40 @@ database. Missing proposal operations or unavailable credentials prevent
 active startup. The gating code checks concrete adapter functions;
 there is no environment acknowledgement that can substitute for them.
 
+## Several knowledge bases on one gateway
+
+One Bun gateway can serve N separate databases; each stays a separate Rust
+process with its own root, KB UUID, credential table, binary checksum and
+projection directory. The gateway only routes: `?kb=<id>` selects an entry,
+an absent `kb` selects the one marked `isDefault`, and an unknown id is a 404
+that never falls back to another database.
+
+Register them in one absolute, owner-private catalog file and mount it at
+`/run/x-sage-db-catalog.json` (`X_SAGE_BUN_CATALOG_FILE` sets
+`X_SAGE_DB_CATALOG`). `catalog.example.json` has the exact shape; every path in
+it is a container path, so the file names the files Bun already mounts.
+
+Adding a KB means:
+
+1. a new qualified Rust root and a second `x-sage-db@<kb>.service` instance on
+   its own loopback port (`x-sage-db@.service.in`);
+2. a credential directory whose tokens are **not** reused from any other entry
+   (a token that reads two stores is not scoped);
+3. one catalog entry, then a container restart.
+
+Startup refuses a catalog with no default, two defaults, a repeated id or slug,
+a credential shared across entries, or a database whose own
+`/api/knowledge-bases` disagrees with its entry. With `X_SAGE_DB_CATALOG`
+unset, the flat `X_SAGE_DB_KB_UUID` / `X_SAGE_DB_KB_SLUG` / token-file bindings
+still describe exactly one database, so existing deployments are unchanged.
+
+Readiness is per database and aggregated: `/api/health` lists
+`knowledgeBases[].databaseReady` and stays 503 unless every entry is ready, so
+one fenced store cannot look like a healthy gateway. `databaseSourceIdentity`
+remains the default database's identity for the release assertion.
+`/api/knowledge-bases` lists every entry; `/api/meta?kb=<id>` reports that
+database's node and edge counts.
+
 ## Release and rollback boundaries
 
 1. Prepare and seal the production legacy authority capture after ingress is

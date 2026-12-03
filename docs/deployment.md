@@ -24,6 +24,18 @@ x-sage --server http://localhost:3001 activate decision
 标准 C/S + B/S：服务端是唯一读得到知识库的组件，CLI 与浏览器都是它的 REST 客户端。
 生产的 Bun 网关提供 `/api/*` 与静态前端，通过私有回环地址访问 Rust 数据库。
 
+一个网关可以同时托管多个知识库：每个库是独立的 sage-db 进程（独立根目录、
+KB UUID、凭据表、投影目录和回环端口），网关按 `?kb=<id>` 路由；不带 `kb` 时用目录
+文件里唯一标记 `isDefault` 的那一个，未知 id 返回 404 而不回退到其它库。
+登记方式是绝对路径的 catalog 文件（`X_SAGE_DB_CATALOG`，Compose 用
+`X_SAGE_BUN_CATALOG_FILE` 挂载），示例见
+[`deploy/native-candidate/catalog.example.json`](../deploy/native-candidate/catalog.example.json)。
+未设置 catalog 时，扁平的 `X_SAGE_DB_KB_UUID` / `X_SAGE_DB_KB_SLUG` / 各 token 文件变量
+仍然只描述一个库，现有部署无需改动。`/api/health` 会按库报告
+`knowledgeBases[].databaseReady`，任一库未就绪整体即 503。
+新增库的完整步骤（第二个 Rust 实例、独立凭据、重启）见
+[原生运行环境操作说明](../deploy/native-candidate/OPERATIONS.md)。
+
 ## 生产（x99）
 
 生产由 x99 上的 `x-sage-bun-release.timer` 跟踪 GitHub `main`。旧版 GitHub

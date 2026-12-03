@@ -3,7 +3,7 @@ import { cors } from "hono/cors";
 import { compress } from "hono/compress";
 import { timingSafeEqual } from "node:crypto";
 import { bodyLimit } from "hono/body-limit";
-import { handleRequest, type ApiMethod, type ApiRequest, type NativeTermReader } from "@x-sage/service";
+import { handleRequest, nativeKnowledgeBases, type ApiMethod, type ApiRequest, type NativeSource } from "@x-sage/service";
 import { kb, type KbContext, wantsText } from "@x-sage/service";
 import { readBuildInfo } from "./build-info.ts";
 import type { NativeHealth } from "./native-startup.ts";
@@ -12,8 +12,11 @@ export interface AppOptions {
   /** Absolute path to the KB directory. */
   kbRoot: string;
   registryPath?: string | undefined;
-  /** Isolated, partial database integration. Unwired operations are refused. */
-  nativeTermReader?: NativeTermReader;
+  /**
+   * Native database integration: one reader, or a catalog of readers keyed by
+   * the KB id clients select. Unwired operations are refused.
+   */
+  nativeTermReader?: NativeSource;
   nativeHealth?: () => Promise<NativeHealth>;
   /** Origin allowed to call the API; defaults to any, which suits local dev. */
   corsOrigin?: string;
@@ -94,7 +97,9 @@ export function createApp(options: AppOptions) {
       return c.json({ ok: report.status === 200, ...body, ...readBuildInfo() }, report.status === 200 ? 200 : 503);
     }
     const native = await options.nativeHealth();
-    return c.json({ ...native, kb: options.kbRoot, ...readBuildInfo() }, native.ok ? 200 : 503);
+    const source = options.nativeTermReader;
+    const kbCount = source === undefined ? {} : { kbCount: nativeKnowledgeBases(source).length };
+    return c.json({ ...native, ...kbCount, kb: options.kbRoot, ...readBuildInfo() }, native.ok ? 200 : 503);
   });
 
   // Every other /api route goes through the dispatcher. Registering one handler

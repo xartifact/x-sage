@@ -41,8 +41,8 @@ export type { ProposalMergeDecision, ProposalMergeFile, ProposalMergePort } from
 export { validateConcepts } from "./validate.ts";
 export type { ConceptValidationReport } from "./validate.ts";
 
-export { handleRequest, wantsText } from "./api.ts";
-export type { ApiMethod, ApiRequest, ApiResponse, NativeTermReader } from "./api.ts";
+export { handleRequest, wantsText, nativeKnowledgeBases } from "./api.ts";
+export type { ApiMethod, ApiRequest, ApiResponse, NativeTermReader, NativeCatalog, NativeCatalogEntry, NativeSource } from "./api.ts";
 
 export {
   renderActivation,

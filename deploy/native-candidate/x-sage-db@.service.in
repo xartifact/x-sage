@@ -1,0 +1,32 @@
+# Additional sage-db process for one extra knowledge base.
+#
+# Each Rust process owns exactly one store and one KB UUID. Hosting a second KB
+# means a second process on its own loopback port, its own environment file,
+# credential table and binary checksum. The file names carry the instance name
+# so two installs cannot overwrite each other.
+#
+# Install as an operator user template unit (`@` enables the %i instance):
+#   ~/.config/systemd/user/x-sage-db@.service
+#   systemctl --user enable --now x-sage-db@moying.service
+# with, per instance <kb>:
+#   ~/.config/x-sage-db/<kb>/database.env      SAGE_DB_ROOT, SAGE_DB_KB_UUID, SAGE_DB_LISTEN
+#   ~/.config/x-sage-db/<kb>/credentials.tsv
+#   ~/.config/x-sage-db/<kb>/server.sha256
+[Unit]
+Description=x-sage-db database for the %i knowledge base
+
+[Service]
+Type=exec
+EnvironmentFile=%h/.config/x-sage-db/%i/database.env
+Environment=SAGE_DB_CREDENTIALS=%h/.config/x-sage-db/%i/credentials.tsv
+ExecStartPre=/usr/bin/sha256sum --check --strict %h/.config/x-sage-db/%i/server.sha256
+ExecStart=%h/.local/share/x-sage-db/current/sage-db-server
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -85,16 +85,18 @@ test("startup checks product coverage, release identity, and the exact scope of 
     broadAux = false;
 
     const native = (await connectNativeStartup(env, "127.0.0.1", "public"))!;
-    expect(native.reader.kbName).toBe("Authoritative DB name");
-    expect(native.reader.createConcept).toBeFunction();
-    expect(native.reader.readActivation).toBeFunction();
-    expect(native.reader.readGraphSnapshot).toBeFunction();
-    expect(native.reader.publishArtifacts).toBeFunction();
-    expect(native.reader.frontier?.read).toBeFunction();
-    expect(native.reader.checkpoints?.inspect).toBeFunction();
+    expect(native.catalog.knowledgeBases.map(({ id, name, isDefault }) => ({ id, name, isDefault })))
+      .toEqual([{ id: "default", name: "Authoritative DB name", isDefault: true }]);
+    const reader = native.catalog.knowledgeBases[0]!.reader;
+    expect(reader.createConcept).toBeFunction();
+    expect(reader.readActivation).toBeFunction();
+    expect(reader.readGraphSnapshot).toBeFunction();
+    expect(reader.publishArtifacts).toBeFunction();
+    expect(reader.frontier?.read).toBeFunction();
+    expect(reader.checkpoints?.inspect).toBeFunction();
     expect(new Set(observations)).toEqual(new Set(["read", "write_aux", "write_concept"]));
 
-    const app = createApp({ kbRoot: directory, nativeTermReader: native.reader, nativeHealth: native.health });
+    const app = createApp({ kbRoot: directory, nativeTermReader: native.catalog, nativeHealth: native.health });
     const healthyDb = await app.request("/api/health");
     expect(healthyDb.status).toBe(503);
     expect(await healthyDb.json()).toMatchObject({ databaseReady: true, mode: "rehearsal", ok: false });
@@ -104,7 +106,7 @@ test("startup checks product coverage, release identity, and the exact scope of 
     expect(await unavailableDb.json()).toMatchObject({ databaseReady: false, ok: false });
 
     const complete = {
-      ...native.reader,
+      ...reader,
       readProposalFiles: async () => ({
         lists: { edges: [], atoms: [], bodies: [] },
         readBody: async () => ({ body: "", revision: "fixture" }),
@@ -141,12 +143,12 @@ test("startup checks product coverage, release identity, and the exact scope of 
     await expect(connectNativeStartup(active, "127.0.0.1", "public")).rejects.toThrow("scoped credential");
     capabilities.set(review, "review");
     const running = await connectNativeStartup(active, "127.0.0.1", "public");
-    expect(running?.reader.submitProposal?.body).toBeFunction();
-    expect(running?.reader.proposalMerge?.decide).toBeFunction();
+    expect(running?.catalog.knowledgeBases[0]?.reader.submitProposal?.body).toBeFunction();
+    expect(running?.catalog.knowledgeBases[0]?.reader.proposalMerge?.decide).toBeFunction();
     expect(await running?.health()).toMatchObject({ mode: "active", ok: true, databaseReady: true });
     expect(new Set(observations)).toEqual(new Set(["read", "write_aux", "write_concept", "propose", "review"]));
 
-    const { readActivation: _omitted, ...partial } = native.reader;
+    const { readActivation: _omitted, ...partial } = reader;
     expect(() => requireActiveCoverage(partial)).toThrow("activation");
     const candidateWithoutActivation = createApp({ kbRoot: directory, nativeTermReader: partial });
     expect((await candidateWithoutActivation.request("/api/health")).status).toBe(503);

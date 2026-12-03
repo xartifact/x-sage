@@ -146,6 +146,62 @@ export interface NativeTermReader {
   readTermDocument(slug: string): Promise<{ body: string; frontmatter: ConceptFrontmatter } | null>;
 }
 
+/**
+ * One database connection the gateway serves under a selectable KB id.
+ *
+ * Every entry owns a complete adapter: two databases never share a reader, so
+ * a request can only reach the store it names.
+ */
+export interface NativeCatalogEntry {
+  readonly id: string;
+  readonly name: string;
+  /** Served when the request carries no `kb` selection. */
+  readonly isDefault: boolean;
+  readonly reader: NativeTermReader;
+}
+
+/** N configured native databases behind one gateway. */
+export interface NativeCatalog {
+  readonly knowledgeBases: readonly NativeCatalogEntry[];
+}
+
+/** A single configured database, or several. */
+export type NativeSource = NativeTermReader | NativeCatalog;
+
+/**
+ * Normalize a connection into a catalog.
+ *
+ * A single reader stays valid: it is the one-KB deployment shape, and the
+ * caller does not have to know which form it configured. An ambiguous catalog
+ * (no default, two defaults, or a repeated id) is refused rather than resolved
+ * by position, because serving the wrong KB under a selection is silent.
+ */
+export function nativeKnowledgeBases(source: NativeSource): readonly NativeCatalogEntry[] {
+  if (!("knowledgeBases" in source)) {
+    return [{ id: source.kbSlug, name: source.kbName ?? source.kbSlug, isDefault: true, reader: source }];
+  }
+  const entries = source.knowledgeBases;
+  if (entries.length === 0) throw new Error("Native catalog lists no knowledge base");
+  if (new Set(entries.map((entry) => entry.id)).size !== entries.length) {
+    throw new Error("Native catalog repeats a knowledge base id");
+  }
+  if (entries.filter((entry) => entry.isDefault).length !== 1) {
+    throw new Error("Native catalog requires exactly one default knowledge base");
+  }
+  return entries;
+}
+
+/** Resolve one request's `kb` selection; an unserved id is a 404, never a fallback. */
+function selectNativeKnowledgeBase(
+  entries: readonly NativeCatalogEntry[],
+  requested: string | undefined,
+): NativeCatalogEntry {
+  if (requested === undefined) return entries.find((entry) => entry.isDefault)!;
+  const entry = entries.find((candidate) => candidate.id === requested);
+  if (!entry) throw new ApiError(404, "Unknown knowledge base");
+  return entry;
+}
+
 export type ApiMethod = "GET" | "POST" | "PUT";
 
 export interface ApiRequest {
@@ -287,17 +343,20 @@ export async function handleRequest(
   ctx: KbContext,
   request: ApiRequest,
   accept?: string,
-  nativeTermReader?: NativeTermReader,
+  nativeTermSource?: NativeSource,
 ): Promise<ApiResponse> {
   const { method, path, query } = request;
   const format = parseFormat(query, accept);
 
   try {
-    if (nativeTermReader) {
+    if (nativeTermSource) {
+      // One selection resolves every native route below: the request either
+      // names a served KB or gets the configured default, so no handler has to
+      // repeat the check and none can forget it.
+      const knowledges = nativeKnowledgeBases(nativeTermSource);
+      const selected = selectNativeKnowledgeBase(knowledges, query.kb);
+      const nativeTermReader = selected.reader;
       if (method === "POST" && path === "/proposals/merge" && nativeTermReader.proposalMerge) {
-        if (query.kb !== undefined && query.kb !== nativeTermReader.kbSlug) {
-          throw new ApiError(404, "Unknown knowledge base");
-        }
         const body = request.body === undefined ? {} : requireBody(request);
         const target = optionalField(body, "file") ?? "all";
         try {
@@ -317,15 +376,9 @@ export async function handleRequest(
       // An incomplete adapter fails closed. Unconnected operations cannot reach
       // an older authority when this database connection is attached.
       if (method === "POST" && path === "/proposals" && nativeTermReader.submitProposal) {
-        if (query.kb !== undefined && query.kb !== nativeTermReader.kbSlug) {
-          throw new ApiError(404, "Unknown knowledge base");
-        }
         return await submitProposalRoute(ctx, request, format, nativeTermReader.submitProposal);
       }
       if (method === "POST" && path === "/concepts" && nativeTermReader.createConcept && nativeTermReader.readGraphSnapshot) {
-        if (query.kb !== undefined && query.kb !== nativeTermReader.kbSlug) {
-          throw new ApiError(404, "Unknown knowledge base");
-        }
         const { meta, molecule } = requireConceptUpload(request);
         try {
           const { graph, writeBasis } = await nativeTermReader.readGraphSnapshot();
@@ -350,18 +403,13 @@ export async function handleRequest(
           throw new ApiError(503, "Database unavailable");
         }
       }
-      if (path === "/knowledge-bases" && method === "GET" && nativeTermReader.kbName !== undefined) {
-        return json(200, { knowledgeBases: [{
-          id: nativeTermReader.kbSlug,
-          name: nativeTermReader.kbName,
-          isDefault: true,
-        }] });
+      if (path === "/knowledge-bases" && method === "GET") {
+        return json(200, {
+          knowledgeBases: knowledges.map(({ id, name, isDefault }) => ({ id, name, isDefault })),
+        });
       }
       if (method === "PUT" && (path === "/graph" || path === "/manifest") &&
           nativeTermReader.publishArtifacts && nativeTermReader.readGraphSnapshot) {
-        if (query.kb !== undefined && query.kb !== nativeTermReader.kbSlug) {
-          throw new ApiError(404, "Unknown knowledge base");
-        }
         const regenerateManifest = path === "/manifest" ||
           (request.body !== undefined && requireBody(request).manifest === true);
         try {
@@ -380,9 +428,6 @@ export async function handleRequest(
       }
       const checkpointMatch = /^\/checkpoints\/([^/]+)$/.exec(path);
       if (checkpointMatch && nativeTermReader.checkpoints) {
-        if (query.kb !== undefined && query.kb !== nativeTermReader.kbSlug) {
-          throw new ApiError(404, "Unknown knowledge base");
-        }
         const checkpointSlug = decodeURIComponent(checkpointMatch[1]!);
         try {
           return await checkpointRoute(ctx, request, format, checkpointSlug, nativeTermReader.checkpoints);
@@ -404,9 +449,6 @@ export async function handleRequest(
       const canActivate = activationMatch !== null && nativeTermReader.readActivation !== undefined;
       if (!frontier && (method !== "GET" || (!match && !canActivate && !canReadProposals && (!graphRead || !nativeTermReader.readGraphSnapshot)))) {
         throw new ApiError(503, "Operation is not connected to x-sage-db");
-      }
-      if (query.kb !== undefined && query.kb !== nativeTermReader.kbSlug) {
-        throw new ApiError(404, "Unknown knowledge base");
       }
       const slug = match && decodeURIComponent(match[1]!);
       const edgeSlug = edgeMatch && decodeURIComponent(edgeMatch[1]!);
@@ -464,7 +506,7 @@ export async function handleRequest(
           }
           const { graph, manifest, bodies } = await nativeTermReader.readGraphSnapshot(path === "/viz" && format !== "text");
           if (path === "/meta") {
-            return json(200, { kb: ctx.root, nodes: graph.nodes.length, edges: graph.edges.length });
+            return json(200, { kb: selected.id, nodes: graph.nodes.length, edges: graph.edges.length });
           }
           if (path === "/path" && from !== undefined && to !== undefined) {
             const result = pathInGraph(graph, from, to);

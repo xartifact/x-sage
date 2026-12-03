@@ -117,6 +117,34 @@ command -v -a x-sage      # 看全部命中项；第一个才是实际执行的
 x-sage --version          # 确认报出的 commit 是刚装的那个
 ```
 
+### 给 agent 的安装提示词（可直接粘贴）
+
+在另一台机器上让 agent 完成安装时，把下面整段作为任务发给它：
+
+```text
+在这台机器上安装 x-sage（概念知识库 CLI + Skills），按顺序执行：
+
+1. 前置检查：需要 bun 与 curl（bun --version、curl --version）。缺 bun 就按
+   https://bun.sh/docs/installation 安装 bun；不要用 npm。
+2. 安装（联网，不需要克隆仓库）：
+   curl -fsSL https://raw.githubusercontent.com/xartifact/x-sage/main/scripts/install-cli.sh | bash
+   需要可复现时固定 commit：
+   curl -fsSL https://raw.githubusercontent.com/xartifact/x-sage/main/scripts/install-cli.sh \
+     | X_SAGE_REF=<完整40位commit> bash
+3. 让命令生效：把 ~/.local/bin 放在 PATH 最前（zsh 写 ~/.zshrc，bash 写 ~/.bashrc），重开 shell。
+   然后执行 command -v -a x-sage，第一个必须是 ~/.local/bin/x-sage；
+   若命中的是更靠前的旧入口（如 ~/.bun/bin/x-sage），删掉它或调整 PATH，不要动它指向的文件。
+   确认 x-sage --version 打印 version + 40 位 commit，且不是 unknown。
+4. 配置服务端：写 ~/.config/x-sage/config.toml
+     server = "https://x-sage.ts.xartifact.dev"   # 该域名只在 tailnet 内可达
+     token = "<write token>"                      # 仅写操作需要，读操作可省略
+   优先级：--server/--token > X_SAGE_SERVER/X_SAGE_TOKEN > 配置文件。
+5. 验证：x-sage validate --graph 应通过。报 cannot reach 表示不在 tailnet 或地址错误，
+   不是服务异常；不要改代码去“修”它。
+6. 汇报：安装器的 commit、x-sage --version、validate --graph 的结果。
+   安装失败时贴安装器打印的最后 20 行（它会打印 nothing was installed），不要重试掩盖错误。
+```
+
 ### 配置
 
 ```toml
@@ -288,6 +316,12 @@ X_SAGE_REGISTRY=/data/registry.json X_SAGE_KB=/data/kb/default bun run server
 只设置 `X_SAGE_KB` 时保留旧的单库模式。Docker 使用多库时，需挂载注册表和其中引用的所有库，
 并设置 `X_SAGE_REGISTRY`；仅替换前端文件不能让旧服务支持切库。注册表为空时网页显示空态。
 新增库目前仍通过服务端注册表和 KB 目录配置，不提供网页创建/删除知识库。
+
+原生（sage-db）模式同样支持多库，但登记方式不同：它不使用上面的注册表，而是一个
+绝对路径的 catalog 文件（`X_SAGE_DB_CATALOG`），每个条目指向独立 sage-db 实例的
+回环地址、KB UUID、凭据文件与投影目录。未设置时扁平的
+`X_SAGE_DB_KB_UUID`/`X_SAGE_DB_KB_SLUG`/token 文件变量仍表示单库。
+加库步骤见 [deploy/native-candidate/OPERATIONS.md](deploy/native-candidate/OPERATIONS.md)。
 
 创建概念与提案合并共用 `.write.lock`。创建过程不会按锁年龄强行抢锁；异常退出后如遗留锁，
 必须先确认没有活动写入再由运维清理。创建成功但派生图/索引更新失败时会返回提示，
