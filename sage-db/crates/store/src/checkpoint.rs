@@ -528,3 +528,180 @@ pub fn entries_from_checkpoint(
     }
     Ok(entries)
 }
+
+/// Why a checkpoint was not published.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PublishSkip {
+    /// The strategy asked for no publication at this version.
+    NotDue,
+    /// A projection for this version already exists.
+    AlreadyPresent,
+}
+
+/// When to publish a checkpoint.
+///
+/// Publishing on every commit would write a full projection per write — 5.2 MB for the production
+/// KB — which is a write amplification an operator would feel and no writer would thank us for.
+/// Publishing never would leave the open path replaying the whole chain, which is the cost this
+/// exists to remove. A version interval is the simplest policy that is both bounded and
+/// predictable: the tail a restore replays is at most `interval` versions.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PublishPolicy {
+    /// Publish when `version % interval == 0`. Zero disables publication entirely.
+    pub interval: u64,
+}
+
+impl PublishPolicy {
+    /// The default: one checkpoint per 64 versions.
+    ///
+    /// 64 bounds a restore's tail to 64 versions while keeping the projection's cost negligible
+    /// against the commits it covers.
+    pub const DEFAULT: Self = Self { interval: 64 };
+
+    /// Never publish.
+    pub const OFF: Self = Self { interval: 0 };
+
+    /// Whether a checkpoint should be written at `version`.
+    #[must_use]
+    pub const fn is_due(&self, version: u64) -> bool {
+        self.interval != 0 && version != 0 && version % self.interval == 0
+    }
+}
+
+/// Build and publish a checkpoint for the version a fold now holds.
+///
+/// The projection is assembled from the fold itself: its current records become canonical event
+/// images, and its outcomes, imports and high-water marks are copied as they stand. Nothing is
+/// re-read from disk, so the projection describes exactly the state the handle just published.
+///
+/// # Errors
+///
+/// [`OpenRefusal`] for budget/stop, or when an image cannot be encoded. A refusal leaves no
+/// checkpoint: the open path then replays, which is correct though slower.
+pub fn publish_for_fold<F: FileSystem>(
+    fs: &F,
+    root: &F::Dir,
+    families: &Families<F>,
+    fold: &crate::fold::StateFold,
+    kb_uuid: KbUuid,
+    version: u64,
+    digests: CheckpointDigests,
+    limits: &Limits,
+    ledger: &mut dyn LeaseLedger,
+) -> Result<Option<Id128>, OpenRefusal> {
+    use sage_db_types::framing::Refusal;
+
+    ledger
+        .try_charge_entries(1)
+        .map_err(|e| OpenRefusal::Refused(Refusal::Budget(e)))?;
+
+    // Event images for every live record. `current_records` yields the same set `state_digest`
+    // covers, so the projection and the digest cannot describe different states.
+    // The two singletons at revision 1 came from ONE Genesis event, and neither has a standalone
+    // creation tag. They are collected here and emitted as that single event after the loop, so a
+    // projection describes the same events the log did rather than inventing a shape.
+    let mut genesis_metadata: Option<&sage_db_types::persist::KbMetadataRecord> = None;
+    let mut genesis_rules: Option<&sage_db_types::persist::RuleConfigRecord> = None;
+
+    let mut events: Vec<Vec<u8>> = Vec::new();
+    for record in fold.current_records() {
+        ledger
+            .checkpoint()
+            .map_err(|s| OpenRefusal::Refused(Refusal::Stopped(s)))?;
+        if crate::record_image::is_genesis_half(record) {
+            match record {
+                crate::fold::FoldedRecord::KbMetadata(metadata) => genesis_metadata = Some(metadata),
+                crate::fold::FoldedRecord::RuleConfig(rules) => genesis_rules = Some(rules),
+                _ => {}
+            }
+            continue;
+        }
+        let mut image = Vec::new();
+        match crate::record_image::image_of(record, &mut image, ledger) {
+            Ok(()) => {}
+            Err(crate::record_image::ImageError::Budget(error)) => {
+                return Err(OpenRefusal::Refused(Refusal::Budget(error)));
+            }
+            Err(crate::record_image::ImageError::Stopped(stop)) => {
+                return Err(OpenRefusal::Refused(Refusal::Stopped(stop)));
+            }
+            Err(crate::record_image::ImageError::Allocation { requested }) => {
+                return Err(OpenRefusal::Refused(Refusal::Allocation { requested }));
+            }
+            // The fold accepted this record, so the writer refusing it means the event this module
+            // chose is wrong. Reported through the unsupported class rather than as corruption:
+            // the data is fine, and telling an operator to restore a backup would be wrong.
+            Err(crate::record_image::ImageError::TagMismatch) => {
+                return Err(OpenRefusal::Unsupported(
+                    crate::open::UnsupportedReason::UnencodableRecordKind,
+                ));
+            }
+        }
+        events.push(image);
+    }
+
+    // Both halves or neither: `write_genesis` is defined as establishing both, and a projection
+    // holding only one would mean the fold is missing a record the digest already covered.
+    match (genesis_metadata, genesis_rules) {
+        (Some(metadata), Some(rules)) => {
+            let mut image = Vec::new();
+            match crate::record_image::genesis_image(metadata, rules, &mut image, ledger) {
+                Ok(()) => events.push(image),
+                Err(crate::record_image::ImageError::Budget(error)) => {
+                    return Err(OpenRefusal::Refused(Refusal::Budget(error)));
+                }
+                Err(crate::record_image::ImageError::Stopped(stop)) => {
+                    return Err(OpenRefusal::Refused(Refusal::Stopped(stop)));
+                }
+                Err(crate::record_image::ImageError::Allocation { requested }) => {
+                    return Err(OpenRefusal::Refused(Refusal::Allocation { requested }));
+                }
+                Err(crate::record_image::ImageError::TagMismatch) => {
+                    return Err(OpenRefusal::Unsupported(
+                        crate::open::UnsupportedReason::UnencodableRecordKind,
+                    ));
+                }
+            }
+        }
+        (None, None) => {}
+        // One half without the other cannot happen in a fold that passed the digest check, so it
+        // is this build's defect rather than a data verdict.
+        _ => {
+            return Err(OpenRefusal::Unsupported(
+                crate::open::UnsupportedReason::UnencodableRecordKind,
+            ));
+        }
+    }
+
+    let outcomes: Vec<RequestOutcomeEvent> = fold
+        .outcomes()
+        .iter()
+        .map(|(_, outcome)| outcome.event.event().clone())
+        .collect();
+    let imports: Vec<ImportSessionRecord> = fold
+        .imports()
+        .iter()
+        .map(|(_, session)| session.record.clone())
+        .collect();
+    let watermarks: Vec<Watermark> = fold
+        .high_water_all()
+        .map(|(space, hwm)| Watermark { space, hwm })
+        .collect();
+
+    let source = CheckpointSource {
+        kb_uuid,
+        version,
+        digests,
+        events: &events,
+        outcomes: &outcomes,
+        imports: &imports,
+        watermarks: &watermarks,
+    };
+    // The identity follows the version, so a repeated attempt writes the same name and
+    // `publish_no_overwrite` reports the existing projection instead of accumulating copies.
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&version.to_le_bytes());
+    let identity = Id128::from_bytes(bytes);
+    publish(fs, root, families, &source, identity, limits, ledger)?;
+    Ok(Some(identity))
+}

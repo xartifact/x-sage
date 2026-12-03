@@ -32,6 +32,7 @@ pub mod names;
 pub mod open;
 pub mod os;
 pub mod pin;
+pub mod record_image;
 pub mod prepared;
 pub mod typed;
 pub mod view;

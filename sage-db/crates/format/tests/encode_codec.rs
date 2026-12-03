@@ -238,6 +238,7 @@ fn manifest_to_encode(bytes: &[u8]) -> DecodedManifest {
         rules_profile: h.rules_profile,
         rules_digest: h.rules_digest,
         state_digest: h.state_digest,
+        state_root: h.state_root,
         graph_digest: h.graph_digest,
         chain_digest: h.chain_digest,
         bookkeeping_digest: h.bookkeeping_digest,

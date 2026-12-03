@@ -214,6 +214,17 @@ pub struct Store<F: FileSystem> {
     current_view: Option<crate::view::TaggedView>,
     /// Owned derived transaction framing, on the same committed chain as the publication.
     history_frames: Option<crate::history::HistoryFrame>,
+    /// When to publish a checkpoint. A policy rather than a flag because "never" and "every
+    /// commit" are both wrong: one leaves the open path replaying the whole chain, the other
+    /// writes a full projection per write.
+    checkpoint_policy: crate::checkpoint::PublishPolicy,
+    /// Version the replay began at: the last checkpoint it accepted, or 1.
+    replay_start: Option<u64>,
+    /// Why the most recent publication attempt failed, if it did.
+    ///
+    /// Publication is best-effort, which must not mean unexplainable: a missing accelerator with
+    /// no reason is indistinguishable from one the policy never asked for.
+    last_checkpoint_refusal: Option<String>,
 }
 
 /// Borrowed files and the durable basis a backup must bind before selecting a version.
@@ -280,6 +291,9 @@ impl<F: FileSystem> Store<F> {
             pin: None,
             current_view: None,
             history_frames: None,
+            checkpoint_policy: crate::checkpoint::PublishPolicy::DEFAULT,
+            last_checkpoint_refusal: None,
+            replay_start: None,
         }
     }
 
@@ -350,6 +364,9 @@ impl<F: FileSystem> Store<F> {
             pin: None,
             current_view: None,
             history_frames: None,
+            checkpoint_policy: crate::checkpoint::PublishPolicy::DEFAULT,
+            last_checkpoint_refusal: None,
+            replay_start: None,
         })
     }
 
@@ -1197,6 +1214,29 @@ impl<F: FileSystem> Store<F> {
         self.kb_uuid
     }
 
+    /// Why the last checkpoint publication failed, when it did.
+    #[must_use]
+    pub fn last_checkpoint_refusal(&self) -> Option<&str> {
+        self.last_checkpoint_refusal.as_deref()
+    }
+
+    /// Choose when this handle publishes checkpoints.
+    ///
+    /// A serving process normally keeps the default; a bulk import or a test wants a different
+    /// interval, and making it a method keeps the policy out of every constructor.
+    pub fn set_checkpoint_policy(&mut self, policy: crate::checkpoint::PublishPolicy) {
+        self.checkpoint_policy = policy;
+    }
+
+    /// The version the last open began replaying from: 1 means a full replay.
+    ///
+    /// Diagnostic, not authority. It exists so "the checkpoint was used" is a fact a caller can
+    /// assert rather than something inferred from how long an open took.
+    #[must_use]
+    pub const fn replay_started_at(&self) -> Option<u64> {
+        self.replay_start
+    }
+
     /// The incremental root this handle currently maintains, if any.
     ///
     /// Diagnostic, not authoritative: the manifest publishes `state_digest`, and this root is a
@@ -1507,6 +1547,33 @@ impl<F: FileSystem> Store<F> {
                             manifest_sha256,
                         },
                     ));
+                }
+                // A checkpoint is an accelerator, so its publication is best-effort and happens
+                // AFTER the commit is durable: a failure here must not turn a committed write into
+                // a reported failure, and the next eligible commit will try again.
+                if self.checkpoint_policy.is_due(version) {
+                    let digests = sage_db_format::checkpoint::CheckpointDigests {
+                        state: facts.state_digest,
+                        graph: facts.graph_digest,
+                        bookkeeping: facts.bookkeeping_digest,
+                        chain: facts.chain_digest,
+                    };
+                    let published = crate::checkpoint::publish_for_fold(
+                        &self.fs,
+                        &self.root,
+                        &self.families,
+                        &self.fold,
+                        self.kb_uuid,
+                        version,
+                        digests,
+                        limits,
+                        ledger,
+                    );
+                    if let Err(refusal) = &published {
+                        // Best-effort by design, but silent: the reason is recorded so an operator
+                        // can see why the accelerator is missing instead of guessing.
+                        self.last_checkpoint_refusal = Some(format!("{refusal:?}"));
+                    }
                 }
                 HandleOutcome::Committed { version, recorded }
             }
@@ -2868,6 +2935,12 @@ pub(crate) fn resolve_observed<F: FileSystem>(
     // opportunistic and never authoritative: a stale, damaged or absent projection falls back to
     // the full replay below, because the log is what proves the state either way.
     let start = select_checkpoint_start(&store.fs, &store.root, &observed, limits, ledger)?;
+    // Recorded before replay so the handle can report which version it began at; 1 is a full
+    // replay, anything higher means the projection was used.
+    store.replay_start = Some(match start.as_ref() {
+        Some(start) => start.checkpoint.version.saturating_add(1),
+        None => 1,
+    });
 
     // Replay into a fold first: failure BEFORE materialization completes offers no handle and no view at all.
     let (fold, current_set, history_frames) = replay_into_fold(

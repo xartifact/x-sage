@@ -206,6 +206,12 @@ pub enum UnsupportedReason {
     FormatVersion,
     /// A file kind that does not belong where it was found.
     FileKind,
+    /// A record could not be re-encoded as an event of any registered family.
+    ///
+    /// Only a checkpoint projection reaches this: it re-encodes folded records, and a record whose
+    /// lifecycle the writer refuses means this build inferred the wrong event for it. The bytes on
+    /// disk are fine, so it is deliberately not a corruption verdict.
+    UnencodableRecordKind,
     /// The file exceeds the ceiling this Store will read at all.
     ///
     /// A ceiling is NOT an unsupported format version: the format may be perfectly well understood, and the same bytes would

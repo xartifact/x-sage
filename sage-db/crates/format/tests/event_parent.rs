@@ -19,10 +19,17 @@ impl SharedLedger for NoBytes {
 }
 #[test]
 fn registry_holes_are_not_registered() {
-    for tag in [24, 36, 52, 71, 87, 102, 117, 134, 155, 174, 188, 207] {
+    // 207 is no longer a hole: it carries `manifest.state_root`. The remaining list is what the
+    // registry still leaves unassigned, and a new assignment must move its tag out of here rather
+    // than quietly making this assertion false.
+    for tag in [24, 36, 47, 52, 71, 87, 102, 117, 134, 155, 174, 188, 208] {
         assert!(!is_registered_field(tag), "unassigned tag {tag} accepted");
     }
     assert!(is_registered_field(99));
+    assert!(
+        is_registered_field(207),
+        "207 carries manifest.state_root and must be registered"
+    );
 }
 #[test]
 fn decoded_field_table_requires_byte_budget() {
