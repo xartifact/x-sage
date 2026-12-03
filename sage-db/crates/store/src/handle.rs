@@ -2904,16 +2904,11 @@ fn select_checkpoint_start<F: FileSystem>(
         Some(tip) => tip,
         None => return Ok(None),
     };
-    let digests = sage_db_format::checkpoint::CheckpointDigests {
-        state: tip.state_digest,
-        graph: tip.graph_digest,
-        bookkeeping: tip.bookkeeping_digest,
-        chain: tip.chain_digest,
-    };
-    // Only a projection at the tip saves the whole replay. An older one would still have to
-    // replay everything after it, and choosing it would make the pass depend on which
-    // checkpoints happen to exist.
-    match crate::checkpoint::select(fs, root, tip.version, &digests, limits, ledger)? {
+    // The newest projection AT OR BELOW the tip. Requiring an exact tip match made the
+    // accelerator almost never apply: a checkpoint is published at a version, and the very next
+    // commit moves the tip past it. Replaying the tail from an older projection is exactly what
+    // the policy's window bounds — `interval` versions of replay, not the whole chain.
+    match crate::checkpoint::select(fs, root, &observed.chain, limits, ledger)? {
         Ok(selected) => Ok(Some(SelectedStart {
             checkpoint: selected.checkpoint,
         })),

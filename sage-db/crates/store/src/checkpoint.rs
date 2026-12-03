@@ -226,11 +226,14 @@ fn checkpoint_refusal(error: CheckpointError) -> OpenRefusal {
 pub fn select<F: FileSystem>(
     fs: &F,
     root: &F::Dir,
-    version: u64,
-    digests: &CheckpointDigests,
+    chain: &[crate::open::ChainRow],
     limits: &Limits,
     ledger: &mut dyn LeaseLedger,
 ) -> Result<Result<SelectedCheckpoint, CheckpointUnavailable>, OpenRefusal> {
+    // A projection is usable when its own version's manifest — looked up on the observed chain,
+    // not assumed to be the tip — still publishes the four digests it recorded. Requiring an
+    // exact tip match rejected every projection one commit after it was written, which is why the
+    // first production checkpoint existed but was never selected.
     let checkpoints = match fs.open_family(root, Family::Checkpoints, CreateDir::Never) {
         Ok(dir) => dir,
         Err(error) if error.kind() == FsErrorKind::NotFound => {
@@ -341,7 +344,24 @@ pub fn select<F: FileSystem>(
                 continue;
             }
         };
-        if !checkpoint_binds(&decoded, version, digests) {
+        // Find the chain row this projection claims, and require the manifest there to agree.
+        let row = chain.iter().find(|row| row.version == decoded.version);
+        let binds = match row {
+            Some(row) => checkpoint_binds(
+                &decoded,
+                row.version,
+                &CheckpointDigests {
+                    state: row.state_digest,
+                    graph: row.graph_digest,
+                    bookkeeping: row.bookkeeping_digest,
+                    chain: row.chain_digest,
+                },
+            ),
+            // A projection naming a version the observed chain does not contain describes a
+            // different chain; it is not usable, and that is a discard rather than an error.
+            None => false,
+        };
+        if !binds {
             discarded += 1;
             continue;
         }
