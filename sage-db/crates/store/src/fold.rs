@@ -1347,6 +1347,30 @@ impl StateFold {
         FoldOutcome::Ok(())
     }
 
+    /// The two singletons as they stand, for a checkpoint projection.
+    ///
+    /// A projection cannot express them as event images — their revisions advance independently,
+    /// so once one moves past revision 1 no registered event reproduces the pair — so the
+    /// publication path takes them as records.
+    #[must_use]
+    pub fn singletons(
+        &self,
+    ) -> (
+        Option<&sage_db_types::persist::KbMetadataRecord>,
+        Option<&sage_db_types::persist::RuleConfigRecord>,
+    ) {
+        let mut metadata = None;
+        let mut rules = None;
+        for record in self.current_records() {
+            match record {
+                FoldedRecord::KbMetadata(value) => metadata = Some(value),
+                FoldedRecord::RuleConfig(value) => rules = Some(value),
+                _ => {}
+            }
+        }
+        (metadata, rules)
+    }
+
     /// Record the committed blob union a snapshot established.
     ///
     /// A projection restores records but cannot re-derive which blobs the chain referenced — that

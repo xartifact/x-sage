@@ -708,7 +708,7 @@ pub fn copy_immutable_data<F: crate::fs::FileSystem>(
     outcome: &MigrationOutcome,
     ledger: &mut dyn crate::lease::LeaseLedger,
 ) -> Result<(), MigrateError> {
-    use crate::fs::{CreateDir, Family, FileSystem};
+    use crate::fs::{CreateDir, Family};
     use crate::names::EntryName;
 
     let source_families = crate::commit::open_families(source_fs, source_root)

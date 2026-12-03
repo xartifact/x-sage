@@ -210,8 +210,12 @@ pub enum UnsupportedReason {
     ///
     /// Only a checkpoint projection reaches this: it re-encodes folded records, and a record whose
     /// lifecycle the writer refuses means this build inferred the wrong event for it. The bytes on
-    /// disk are fine, so it is deliberately not a corruption verdict.
-    UnencodableRecordKind,
+    /// disk are fine, so it is deliberately not a corruption verdict. The variant is named because
+    /// "unencodable record" without saying which one cost a production investigation.
+    UnencodableRecordKind {
+        /// The folded record variant that failed.
+        kind: &'static str,
+    },
     /// The file exceeds the ceiling this Store will read at all.
     ///
     /// A ceiling is NOT an unsupported format version: the format may be perfectly well understood, and the same bytes would

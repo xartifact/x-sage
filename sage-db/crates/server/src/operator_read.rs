@@ -51,6 +51,12 @@ pub(crate) fn health<F: FileSystem>(
         source_identity: &'a str,
         read_ready: bool,
         write_ready: bool,
+        /// Why the last checkpoint publication failed, when it did.
+        ///
+        /// Publication is best-effort, so this is the only place an operator can learn that the
+        /// accelerator is missing for a reason rather than by policy.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        checkpoint_refusal: Option<&'a str>,
     }
     json(
         stream,
@@ -65,6 +71,7 @@ pub(crate) fn health<F: FileSystem>(
             source_identity,
             read_ready,
             write_ready: read_ready && !store.is_fenced(),
+            checkpoint_refusal: store.last_checkpoint_refusal(),
         },
         control,
         ledger,

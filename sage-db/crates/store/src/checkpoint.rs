@@ -96,6 +96,10 @@ pub struct CheckpointSource<'a> {
     pub watermarks: &'a [Watermark],
     /// Every blob the committed events reference, ascending by digest.
     pub blobs: &'a [[u8; 32]],
+    /// The KB metadata singleton at `version`.
+    pub metadata: &'a sage_db_types::persist::KbMetadataRecord,
+    /// The rule-configuration singleton at `version`.
+    pub rules: &'a sage_db_types::persist::RuleConfigRecord,
 }
 
 fn refusal(error: FsError) -> OpenRefusal {
@@ -136,6 +140,8 @@ pub fn publish<F: FileSystem>(
         imports: source.imports.to_vec(),
         watermarks: source.watermarks.to_vec(),
         blobs: source.blobs.to_vec(),
+        metadata: source.metadata.clone(),
+        rules: source.rules.clone(),
     };
 
     let mut image = Vec::new();
@@ -392,6 +398,10 @@ pub struct ReplayStart<'a> {
     pub watermarks: &'a [Watermark],
     /// Every blob the chain's committed events reference, ascending by digest.
     pub blobs: &'a [[u8; 32]],
+    /// The KB metadata singleton the projection holds.
+    pub metadata: &'a sage_db_types::persist::KbMetadataRecord,
+    /// The rule-configuration singleton the projection holds.
+    pub rules: &'a sage_db_types::persist::RuleConfigRecord,
 }
 
 /// Build a fold from a checkpoint projection.
@@ -410,8 +420,6 @@ pub fn fold_from_checkpoint<F: crate::fs::FileSystem>(
     limits: &Limits,
     ledger: &mut dyn LeaseLedger,
 ) -> Result<crate::fold::StateFold, OpenRefusal> {
-    use sage_db_types::framing::Refusal;
-
     let mut fold = crate::fold::StateFold::new();
 
     // Records first, through the snapshot seeder: a projection holds current revisions only, so
@@ -435,12 +443,20 @@ pub fn fold_from_checkpoint<F: crate::fs::FileSystem>(
                 // checkpoint holds an event no reader emits, which is this build's own defect.
                 _ => {
                     return Err(OpenRefusal::Unsupported(
-                        crate::open::UnsupportedReason::UnencodableRecordKind,
+                        crate::open::UnsupportedReason::UnencodableRecordKind {
+                            kind: "non-record event in a projection",
+                        },
                     ));
                 }
             }
         }
     }
+    // The singletons are records on the projection, not events, so they are seeded alongside the
+    // records decoded from images. Seeding them here rather than emitting a synthetic `Genesis`
+    // is what keeps a projection correct after either singleton has been updated.
+    records.push(crate::fold::FoldedRecord::KbMetadata(start.metadata.clone()));
+    records.push(crate::fold::FoldedRecord::RuleConfig(start.rules.clone()));
+
     match fold.seed_from_snapshot(records, start.kb_uuid, ledger) {
         crate::fold::FoldOutcome::Ok(()) => {}
         crate::fold::FoldOutcome::Refused(refusal) => return Err(OpenRefusal::Refused(refusal)),
@@ -588,8 +604,157 @@ pub fn entries_from_checkpoint(
             FormatOutcome::Refused(refusal) => return Err(OpenRefusal::Refused(refusal)),
         }
     }
+    // The two singletons are records on the projection rather than events, so their `StateEntry`
+    // form has to be built here. The tag sets are the ones `storage-digests §4.4.6` assigns to the
+    // Genesis partition, and tag 1 / 13 are omitted for the same reason a projection omits them
+    // everywhere: the key is the entry's own and `changed_fields` is reconstructible.
+    let mut entries = entries;
+    entries.push(singleton_entry(sage_db_types::persist::StateKind::KbMetadata as u16, Vec::new(), start.metadata.revision.get(), metadata_body(start.metadata)?)?);
+    entries.push(singleton_entry(sage_db_types::persist::StateKind::RuleConfig as u16, Vec::new(), start.rules.revision.get(), rules_body(start.rules)?)?);
+    entries.sort_by(|a, b| (a.kind, a.key.as_slice()).cmp(&(b.kind, b.key.as_slice())));
     Ok(entries)
 }
+
+fn singleton_entry(
+    kind: u16,
+    key: Vec<u8>,
+    revision: u64,
+    body: Vec<u8>,
+) -> Result<StateEntry, OpenRefusal> {
+    Ok(StateEntry {
+        kind,
+        key,
+        revision,
+        body,
+    })
+}
+
+/// The canonical body of the `KbMetadata` singleton: tags `2, 7, 8, 14, 144, 145, 146, 147, 148`.
+fn metadata_body(
+    record: &sage_db_types::persist::KbMetadataRecord,
+) -> Result<Vec<u8>, OpenRefusal> {
+    use sage_db_format::event::{EVENT_FLAG_REQUIRED, Field, write_event};
+    use sage_db_format::wire::Writer;
+
+    let mut scratch = Vec::new();
+    let mut ledger = crate::lease::AttemptLedger::open(
+        SINGLETON_BODY_BUDGET,
+        SINGLETON_BODY_ENTRIES,
+        &SINGLETON_CONTROL,
+    )
+    .map_err(|_| {
+        OpenRefusal::Refused(sage_db_types::framing::Refusal::Allocation {
+            requested: SINGLETON_BODY_BUDGET as usize,
+        })
+    })?;
+
+    let revision = record.revision.get().to_le_bytes();
+    let created_at = record.audit.created_at.to_le_bytes();
+    let slug = length_prefixed(record.slug.as_bytes());
+    let name = length_prefixed(record.name.as_bytes());
+    let description = length_prefixed(record.description.as_bytes());
+    let mut domains = (record.domains.len() as u32).to_le_bytes().to_vec();
+    for domain in &record.domains {
+        domains.extend_from_slice(&length_prefixed(domain.as_bytes()));
+    }
+    let mut fields = vec![
+        Field::new(2, &revision),
+        Field::new(8, &created_at),
+        Field::new(144, record.kb_uuid.as_bytes()),
+        Field::new(145, &slug),
+        Field::new(146, &name),
+        Field::new(147, &description),
+        Field::new(148, &domains),
+    ];
+    // Bound to a local: `Field` borrows, so a temporary would die before `write_event`.
+    let reason = record
+        .audit
+        .reason
+        .as_deref()
+        .map(|text| length_prefixed(text.as_bytes()));
+    if let Some(reason) = reason.as_ref() {
+        fields.push(Field::new(7, reason));
+    }
+    if !record.extensions.entries().is_empty() {
+        return Err(OpenRefusal::Unsupported(
+            crate::open::UnsupportedReason::UnencodableRecordKind {
+                kind: "singleton extensions are not projected",
+            },
+        ));
+    }
+    fields.sort_by_key(|field| field.tag());
+    let mut writer = Writer::new(&mut scratch, &mut ledger);
+    write_event(&mut writer, 144, EVENT_FLAG_REQUIRED, &fields).map_err(|_| {
+        OpenRefusal::Unsupported(crate::open::UnsupportedReason::UnencodableRecordKind {
+            kind: "KbMetadata body",
+        })
+    })?;
+    scratch.drain(..6);
+    Ok(scratch)
+}
+
+/// The canonical body of the `RuleConfig` singleton: tags `2, 7, 8, 163, 166, 196`.
+fn rules_body(record: &sage_db_types::persist::RuleConfigRecord) -> Result<Vec<u8>, OpenRefusal> {
+    use sage_db_format::event::{EVENT_FLAG_REQUIRED, Field, write_event};
+    use sage_db_format::wire::Writer;
+
+    let mut ledger = crate::lease::AttemptLedger::open(
+        SINGLETON_BODY_BUDGET,
+        SINGLETON_BODY_ENTRIES,
+        &SINGLETON_CONTROL,
+    )
+    .map_err(|_| {
+        OpenRefusal::Refused(sage_db_types::framing::Refusal::Allocation {
+            requested: SINGLETON_BODY_BUDGET as usize,
+        })
+    })?;
+    let revision = record.revision.get().to_le_bytes();
+    let created_at = record.audit.created_at.to_le_bytes();
+    let profile = record.profile.as_u16().to_le_bytes();
+    let mut fields = vec![
+        Field::new(2, &revision),
+        Field::new(8, &created_at),
+        Field::new(163, &record.rules_digest),
+        Field::new(166, &record.rules_ref),
+        Field::new(196, &profile),
+    ];
+    let reason = record
+        .audit
+        .reason
+        .as_deref()
+        .map(|text| length_prefixed(text.as_bytes()));
+    if let Some(reason) = reason.as_ref() {
+        fields.push(Field::new(7, reason));
+    }
+    if !record.extensions.entries().is_empty() {
+        return Err(OpenRefusal::Unsupported(
+            crate::open::UnsupportedReason::UnencodableRecordKind {
+                kind: "singleton extensions are not projected",
+            },
+        ));
+    }
+    fields.sort_by_key(|field| field.tag());
+    let mut scratch = Vec::new();
+    let mut writer = Writer::new(&mut scratch, &mut ledger);
+    write_event(&mut writer, 160, EVENT_FLAG_REQUIRED, &fields).map_err(|_| {
+        OpenRefusal::Unsupported(crate::open::UnsupportedReason::UnencodableRecordKind {
+            kind: "RuleConfig body",
+        })
+    })?;
+    scratch.drain(..6);
+    Ok(scratch)
+}
+
+fn length_prefixed(bytes: &[u8]) -> Vec<u8> {
+    let mut out = (bytes.len() as u32).to_le_bytes().to_vec();
+    out.extend_from_slice(bytes);
+    out
+}
+
+const SINGLETON_BODY_BUDGET: u64 = 1 << 20;
+const SINGLETON_BODY_ENTRIES: u64 = 4096;
+static SINGLETON_CONTROL: sage_db_types::query::RunToCompletion =
+    sage_db_types::query::RunToCompletion;
 
 /// Why a checkpoint was not published.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -680,23 +845,19 @@ pub fn publish_for_fold<F: FileSystem>(
 
     // Event images for every live record. `current_records` yields the same set `state_digest`
     // covers, so the projection and the digest cannot describe different states.
-    // The two singletons at revision 1 came from ONE Genesis event, and neither has a standalone
-    // creation tag. They are collected here and emitted as that single event after the loop, so a
-    // projection describes the same events the log did rather than inventing a shape.
-    let mut genesis_metadata: Option<&sage_db_types::persist::KbMetadataRecord> = None;
-    let mut genesis_rules: Option<&sage_db_types::persist::RuleConfigRecord> = None;
-
+    // The two singletons never become event images: their revisions advance independently, so a
+    // `Genesis` reproduces the pair only while both are still at revision 1. They travel as
+    // records instead (`Checkpoint::metadata` / `Checkpoint::rules`), which is the only shape that
+    // stays correct after either one is updated.
     let mut events: Vec<Vec<u8>> = Vec::new();
     for record in fold.current_records() {
         ledger
             .checkpoint()
             .map_err(|s| OpenRefusal::Refused(Refusal::Stopped(s)))?;
-        if crate::record_image::is_genesis_half(record) {
-            match record {
-                crate::fold::FoldedRecord::KbMetadata(metadata) => genesis_metadata = Some(metadata),
-                crate::fold::FoldedRecord::RuleConfig(rules) => genesis_rules = Some(rules),
-                _ => {}
-            }
+        if matches!(
+            record,
+            crate::fold::FoldedRecord::KbMetadata(_) | crate::fold::FoldedRecord::RuleConfig(_)
+        ) {
             continue;
         }
         let mut image = Vec::new();
@@ -711,49 +872,13 @@ pub fn publish_for_fold<F: FileSystem>(
             Err(crate::record_image::ImageError::Allocation { requested }) => {
                 return Err(OpenRefusal::Refused(Refusal::Allocation { requested }));
             }
-            // The fold accepted this record, so the writer refusing it means the event this module
-            // chose is wrong. Reported through the unsupported class rather than as corruption:
-            // the data is fine, and telling an operator to restore a backup would be wrong.
-            Err(crate::record_image::ImageError::TagMismatch) => {
+            Err(crate::record_image::ImageError::TagMismatch { kind }) => {
                 return Err(OpenRefusal::Unsupported(
-                    crate::open::UnsupportedReason::UnencodableRecordKind,
+                    crate::open::UnsupportedReason::UnencodableRecordKind { kind },
                 ));
             }
         }
         events.push(image);
-    }
-
-    // Both halves or neither: `write_genesis` is defined as establishing both, and a projection
-    // holding only one would mean the fold is missing a record the digest already covered.
-    match (genesis_metadata, genesis_rules) {
-        (Some(metadata), Some(rules)) => {
-            let mut image = Vec::new();
-            match crate::record_image::genesis_image(metadata, rules, &mut image, ledger) {
-                Ok(()) => events.push(image),
-                Err(crate::record_image::ImageError::Budget(error)) => {
-                    return Err(OpenRefusal::Refused(Refusal::Budget(error)));
-                }
-                Err(crate::record_image::ImageError::Stopped(stop)) => {
-                    return Err(OpenRefusal::Refused(Refusal::Stopped(stop)));
-                }
-                Err(crate::record_image::ImageError::Allocation { requested }) => {
-                    return Err(OpenRefusal::Refused(Refusal::Allocation { requested }));
-                }
-                Err(crate::record_image::ImageError::TagMismatch) => {
-                    return Err(OpenRefusal::Unsupported(
-                        crate::open::UnsupportedReason::UnencodableRecordKind,
-                    ));
-                }
-            }
-        }
-        (None, None) => {}
-        // One half without the other cannot happen in a fold that passed the digest check, so it
-        // is this build's defect rather than a data verdict.
-        _ => {
-            return Err(OpenRefusal::Unsupported(
-                crate::open::UnsupportedReason::UnencodableRecordKind,
-            ));
-        }
     }
 
     let outcomes: Vec<RequestOutcomeEvent> = fold
@@ -777,6 +902,21 @@ pub fn publish_for_fold<F: FileSystem>(
     blobs.sort_unstable();
     blobs.dedup();
 
+    // The two singletons travel as records: their revisions advance independently, so no single
+    // event reproduces the pair once one has moved past revision 1.
+    let (metadata, rules) = fold.singletons();
+    let (metadata, rules) = match (metadata, rules) {
+        (Some(metadata), Some(rules)) => (metadata, rules),
+        // A fold always holds both: genesis establishes them and nothing retires them.
+        _ => {
+            return Err(OpenRefusal::Unsupported(
+                crate::open::UnsupportedReason::UnencodableRecordKind {
+                    kind: "singleton missing from the fold",
+                },
+            ));
+        }
+    };
+
     let source = CheckpointSource {
         kb_uuid,
         version,
@@ -786,6 +926,8 @@ pub fn publish_for_fold<F: FileSystem>(
         imports: &imports,
         watermarks: &watermarks,
         blobs: &blobs,
+        metadata,
+        rules,
     };
     // The identity follows the version, so a repeated attempt writes the same name and
     // `publish_no_overwrite` reports the existing projection instead of accumulating copies.

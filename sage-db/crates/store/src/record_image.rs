@@ -34,8 +34,13 @@ pub enum ImageError {
     /// The writer rejected the record for its chosen tag.
     ///
     /// A programming error in this module, not a data verdict: the record came from a fold that
-    /// already accepted it, so a writer refusal means the tag inference is wrong.
-    TagMismatch,
+    /// already accepted it, so a writer refusal means the tag inference is wrong. The kind is
+    /// named because "unencodable record" without saying which one cost a production
+    /// investigation that a single field would have shortened.
+    TagMismatch {
+        /// The folded record variant that failed.
+        kind: &'static str,
+    },
 }
 
 impl From<sage_db_types::ledger::BudgetError> for ImageError {
@@ -50,6 +55,25 @@ impl From<sage_db_types::query::ControlStop> for ImageError {
     }
 }
 
+/// Which variant a record is, for diagnostics.
+fn kind_name(record: &FoldedRecord) -> &'static str {
+    match record {
+        FoldedRecord::Asset(_) => "Asset",
+        FoldedRecord::Term(_) => "Term",
+        FoldedRecord::Assertion(_) => "Assertion",
+        FoldedRecord::Claim(_) => "Claim",
+        FoldedRecord::Evidence(_) => "Evidence",
+        FoldedRecord::EvidenceLink(_) => "EvidenceLink",
+        FoldedRecord::Vector(_) => "Vector",
+        FoldedRecord::Proposal(_) => "Proposal",
+        FoldedRecord::FrontierEntry(_) => "FrontierEntry",
+        FoldedRecord::SessionCheckpoint(_) => "SessionCheckpoint",
+        FoldedRecord::KbMetadata(_) => "KbMetadata",
+        FoldedRecord::Model(_) => "Model",
+        FoldedRecord::RuleConfig(_) => "RuleConfig",
+    }
+}
+
 fn map_write(error: sage_db_format::wire::WriteError) -> ImageError {
     match error {
         sage_db_format::wire::WriteError::Budget(error) => ImageError::Budget(error),
@@ -58,7 +82,8 @@ fn map_write(error: sage_db_format::wire::WriteError) -> ImageError {
             ImageError::Allocation { requested }
         }
         // A refused encode of a record the fold accepted means the tag chosen here is wrong.
-        _ => ImageError::TagMismatch,
+        // `image_of` supplies the kind, so this arm is only reached through it.
+        _ => ImageError::TagMismatch { kind: "unknown" },
     }
 }
 
@@ -73,6 +98,21 @@ fn map_write(error: sage_db_format::wire::WriteError) -> ImageError {
 /// [`ImageError`]. A writer refusal is `TagMismatch`: the record came from a fold that already
 /// accepted it, so the only way an encode can fail here is this module choosing the wrong event.
 pub fn image_of(
+    record: &FoldedRecord,
+    out: &mut Vec<u8>,
+    ledger: &mut dyn sage_db_types::ledger::SharedLedger,
+) -> Result<(), ImageError> {
+    image_of_inner(record, out, ledger).map_err(|error| match error {
+        // Attach the variant so a refusal names what it could not encode. The writer knows the
+        // record it refused; this call site is the last place the variant is still known.
+        ImageError::TagMismatch { .. } => ImageError::TagMismatch {
+            kind: kind_name(record),
+        },
+        other => other,
+    })
+}
+
+fn image_of_inner(
     record: &FoldedRecord,
     out: &mut Vec<u8>,
     ledger: &mut dyn sage_db_types::ledger::SharedLedger,
@@ -174,61 +214,14 @@ pub fn image_of(
         FoldedRecord::RuleConfig(rules) if rules.revision != RecordRevision::FIRST => {
             write_rule_profile_changed(&mut writer, rules).map_err(map_write)
         }
-        FoldedRecord::KbMetadata(_) | FoldedRecord::RuleConfig(_) => Err(ImageError::TagMismatch),
+        // Neither singleton becomes an event image: their revisions advance independently, so a
+        // `Genesis` reproduces the pair only while both are at revision 1. A checkpoint carries
+        // them as records instead, which is why reaching here is a caller defect rather than a
+        // shape this module can encode.
+        FoldedRecord::KbMetadata(_) | FoldedRecord::RuleConfig(_) => {
+            Err(ImageError::TagMismatch {
+                kind: "singleton must travel as a record",
+            })
+        }
     }
-}
-
-/// Whether this record is one half of the Genesis pair.
-///
-/// The two singletons are established by a single `Genesis` event at revision 1, so a projection
-/// that emitted them individually would produce two events where the log had one — and neither
-/// has a standalone creation tag for a writer to emit.
-#[must_use]
-pub fn is_genesis_half(record: &FoldedRecord) -> bool {
-    match record {
-        FoldedRecord::KbMetadata(metadata) => metadata.revision == RecordRevision::FIRST,
-        FoldedRecord::RuleConfig(rules) => rules.revision == RecordRevision::FIRST,
-        _ => false,
-    }
-}
-
-/// The canonical `Genesis` event image for the singletons a projection holds at revision 1.
-///
-/// Both halves are required: `write_genesis` refuses a record missing either, because the event is
-/// defined as establishing both. The caller passes the pair it took out of the record set.
-///
-/// # Errors
-///
-/// [`ImageError::TagMismatch`] when a half is absent or not at revision 1.
-pub fn genesis_image(
-    metadata: &sage_db_types::persist::KbMetadataRecord,
-    rules: &sage_db_types::persist::RuleConfigRecord,
-    out: &mut Vec<u8>,
-    ledger: &mut dyn sage_db_types::ledger::SharedLedger,
-) -> Result<(), ImageError> {
-    use sage_db_format::structural::write_genesis;
-    use sage_db_types::persist::{GenesisMetadata, GenesisRecord, GenesisRules};
-
-    let record = GenesisRecord {
-        // Genesis's own creation time is the metadata's: the event establishes it, so the two
-        // cannot disagree and no separate field exists to disagree with.
-        created_at: metadata.audit.created_at,
-        reason: rules.audit.reason.clone(),
-        metadata: GenesisMetadata {
-            kb_uuid: metadata.kb_uuid,
-            slug: metadata.slug.clone(),
-            name: metadata.name.clone(),
-            description: metadata.description.clone(),
-            domains: metadata.domains.clone(),
-            extensions: metadata.extensions.clone(),
-        },
-        rules: GenesisRules {
-            profile: rules.profile,
-            rules_digest: rules.rules_digest,
-            rules_ref: rules.rules_ref,
-            extensions: rules.extensions.clone(),
-        },
-    };
-    let mut writer = Writer::new(out, ledger);
-    write_genesis(&mut writer, &record).map_err(map_write)
 }

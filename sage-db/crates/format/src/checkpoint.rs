@@ -115,6 +115,15 @@ pub struct Checkpoint {
     pub imports: Vec<ImportSessionRecord>,
     /// Id-space high-water marks, ascending by space.
     pub watermarks: Vec<Watermark>,
+    /// The KB metadata singleton as it stands at `version`.
+    ///
+    /// Carried as a record rather than an event image because the two singletons are the one case
+    /// a projection cannot express as events: they are established by a single `Genesis` whose
+    /// encoding hard-codes revision 1, and their revisions advance independently — one can be at
+    /// revision 3 while the other is still at 1, leaving no event that reproduces the pair.
+    pub metadata: sage_db_types::persist::KbMetadataRecord,
+    /// The rule-configuration singleton as it stands at `version`.
+    pub rules: sage_db_types::persist::RuleConfigRecord,
     /// Every blob the chain's committed events reference, ascending by digest.
     ///
     /// Carried because the open path derives the durability set from the fold's committed blob
@@ -226,6 +235,20 @@ pub fn encode_checkpoint(
         total = total.checked_add(2 + 16).ok_or_else(corrupt)?;
     }
 
+    // The two singletons are measured by encoding them into a scratch buffer with the same
+    // writer rather than by a second size formula. A formula would have to mirror every optional
+    // field and every string length, and a mismatch only shows up as a debug assertion after the
+    // real encode has already charged for different bytes.
+    let mut scratch: Vec<u8> = Vec::new();
+    {
+        let mut probe = Writer::new(&mut scratch, ledger);
+        write_metadata(&mut probe, &checkpoint.metadata)?;
+        write_rules(&mut probe, &checkpoint.rules)?;
+    }
+    total = total
+        .checked_add(scratch.len())
+        .ok_or_else(corrupt)?;
+
     ledger.try_charge(total as u64)?;
     out.try_reserve_exact(total)
         .map_err(|_| CheckpointError::Allocation { requested: total })?;
@@ -274,6 +297,11 @@ fn write_all(writer: &mut Writer<'_>, checkpoint: &Checkpoint) -> Result<(), Che
     for digest in &checkpoint.blobs {
         writer.bytes(digest).map_err(write_error)?;
     }
+
+    // The two singletons, as records rather than events: their revisions advance independently,
+    // so no registered event reproduces the pair once one has moved past revision 1.
+    write_metadata(writer, &checkpoint.metadata)?;
+    write_rules(writer, &checkpoint.rules)?;
 
     writer
         .count(checkpoint.watermarks.len())
@@ -394,6 +422,12 @@ pub fn decode_checkpoint(
         blobs.push(digest);
     }
 
+    // Same order the writer emits: blobs, then the two singletons, then the watermarks. A
+    // mismatched order still decodes — every field is length-prefixed — so it surfaces as a
+    // structure refusal far from the cause rather than as an obvious parse error.
+    let metadata = read_metadata(&mut reader, max_entry_bytes)?;
+    let rules = read_rules(&mut reader, max_entry_bytes)?;
+
     let watermark_count = reader.count(MAX_ID_SPACES).map_err(read_error)? as usize;
     let mut watermarks = Vec::new();
     watermarks
@@ -424,7 +458,280 @@ pub fn decode_checkpoint(
         imports,
         watermarks,
         blobs,
+        metadata,
+        rules,
     })
+}
+
+/// Write one `KbMetadataRecord` as a self-describing field sequence.
+///
+/// Not an event image: the singleton's revision may be anything from 1 upward, and no registered
+/// event carries an arbitrary singleton revision. The layout mirrors the record's fields in
+/// ascending tag order so a reader can be written against the same table.
+fn write_metadata(
+    writer: &mut Writer<'_>,
+    record: &sage_db_types::persist::KbMetadataRecord,
+) -> Result<(), CheckpointError> {
+    let revision = record.revision.get();
+    let layer_bytes: [u8; 0] = [];
+    let _ = layer_bytes;
+    writer.u64(revision).map_err(write_error)?;
+    writer.bytes(record.kb_uuid.as_bytes()).map_err(write_error)?;
+    writer.str(&record.slug).map_err(write_error)?;
+    writer.str(&record.name).map_err(write_error)?;
+    writer.str(&record.description).map_err(write_error)?;
+    writer.count(record.domains.len()).map_err(write_error)?;
+    for domain in &record.domains {
+        writer.str(domain).map_err(write_error)?;
+    }
+    match record.legacy_frontier_ref {
+        Some(digest) => {
+            writer.u8(1).map_err(write_error)?;
+            writer.bytes(&digest).map_err(write_error)?;
+        }
+        None => writer.u8(0).map_err(write_error)?,
+    }
+    write_optional_audit(writer, &record.audit)?;
+    write_extensions(writer, &record.extensions)?;
+    match &record.changed_fields {
+        Some(tags) => {
+            writer.u8(1).map_err(write_error)?;
+            writer.count(tags.len()).map_err(write_error)?;
+            for tag in tags {
+                writer.u16(*tag).map_err(write_error)?;
+            }
+        }
+        None => writer.u8(0).map_err(write_error)?,
+    }
+    Ok(())
+}
+
+fn read_metadata(reader: &mut Reader<'_>, max_string: u32) -> Result<sage_db_types::persist::KbMetadataRecord, CheckpointError> {
+    let revision = sage_db_types::identity::RecordRevision::new(reader.u64().map_err(read_error)?)
+        .ok_or_else(corrupt)?;
+    let kb_uuid = KbUuid::from_bytes(
+        reader
+            .take_exact(16)
+            .map_err(read_error)?
+            .try_into()
+            .map_err(|_| corrupt())?,
+    );
+    let slug = reader.str(max_string).map_err(read_error)?.to_string();
+    let name = reader.str(max_string).map_err(read_error)?.to_string();
+    let description = reader.str(max_string).map_err(read_error)?.to_string();
+    let domain_count = reader.count(u32::MAX).map_err(read_error)? as usize;
+    let mut domains = Vec::new();
+    domains
+        .try_reserve_exact(domain_count)
+        .map_err(|_| CheckpointError::Allocation {
+            requested: domain_count.saturating_mul(8),
+        })?;
+    for _ in 0..domain_count {
+        domains.push(reader.str(max_string).map_err(read_error)?.to_string());
+    }
+    let legacy_frontier_ref = match reader.u8().map_err(read_error)? {
+        0 => None,
+        1 => Some(reader.digest32().map_err(read_error)?),
+        _ => return Err(corrupt()),
+    };
+    let audit = read_optional_audit(reader, max_string)?;
+    let extensions = read_extensions(reader, max_string)?;
+    let changed_fields = match reader.u8().map_err(read_error)? {
+        0 => None,
+        1 => {
+            let count = reader.count(u32::MAX).map_err(read_error)? as usize;
+            let mut tags = Vec::new();
+            tags.try_reserve_exact(count)
+                .map_err(|_| CheckpointError::Allocation { requested: count * 2 })?;
+            for _ in 0..count {
+                tags.push(reader.u16().map_err(read_error)?);
+            }
+            Some(tags)
+        }
+        _ => return Err(corrupt()),
+    };
+    Ok(sage_db_types::persist::KbMetadataRecord {
+        revision,
+        kb_uuid,
+        slug,
+        name,
+        description,
+        domains,
+        legacy_frontier_ref,
+        audit,
+        extensions,
+        changed_fields,
+    })
+}
+
+fn write_rules(
+    writer: &mut Writer<'_>,
+    record: &sage_db_types::persist::RuleConfigRecord,
+) -> Result<(), CheckpointError> {
+    writer.u64(record.revision.get()).map_err(write_error)?;
+    writer.u16(record.profile.as_u16()).map_err(write_error)?;
+    match record.from_profile {
+        Some(profile) => {
+            writer.u8(1).map_err(write_error)?;
+            writer.u16(profile.as_u16()).map_err(write_error)?;
+        }
+        None => writer.u8(0).map_err(write_error)?,
+    }
+    writer.bytes(&record.rules_digest).map_err(write_error)?;
+    writer.bytes(&record.rules_ref).map_err(write_error)?;
+    match record.dry_run_report_ref {
+        Some(digest) => {
+            writer.u8(1).map_err(write_error)?;
+            writer.bytes(&digest).map_err(write_error)?;
+        }
+        None => writer.u8(0).map_err(write_error)?,
+    }
+    write_optional_audit(writer, &record.audit)?;
+    write_extensions(writer, &record.extensions)?;
+    Ok(())
+}
+
+fn read_rules(reader: &mut Reader<'_>, max_string: u32) -> Result<sage_db_types::persist::RuleConfigRecord, CheckpointError> {
+    let revision = sage_db_types::identity::RecordRevision::new(reader.u64().map_err(read_error)?)
+        .ok_or_else(corrupt)?;
+    let profile = sage_db_types::relation::RuleProfile::from_u16(reader.u16().map_err(read_error)?)
+        .ok_or_else(corrupt)?;
+    let from_profile = match reader.u8().map_err(read_error)? {
+        0 => None,
+        1 => Some(
+            sage_db_types::relation::RuleProfile::from_u16(reader.u16().map_err(read_error)?)
+                .ok_or_else(corrupt)?,
+        ),
+        _ => return Err(corrupt()),
+    };
+    let rules_digest = reader.digest32().map_err(read_error)?;
+    let rules_ref = reader.digest32().map_err(read_error)?;
+    let dry_run_report_ref = match reader.u8().map_err(read_error)? {
+        0 => None,
+        1 => Some(reader.digest32().map_err(read_error)?),
+        _ => return Err(corrupt()),
+    };
+    let audit = read_optional_audit(reader, max_string)?;
+    let extensions = read_extensions(reader, max_string)?;
+    Ok(sage_db_types::persist::RuleConfigRecord {
+        revision,
+        profile,
+        from_profile,
+        rules_digest,
+        rules_ref,
+        dry_run_report_ref,
+        audit,
+        extensions,
+        changed_fields: None,
+    })
+}
+
+fn write_optional_audit(
+    writer: &mut Writer<'_>,
+    audit: &sage_db_types::persist::OptionalActorAudit,
+) -> Result<(), CheckpointError> {
+    match audit.actor {
+        Some(actor) => {
+            writer.u8(1).map_err(write_error)?;
+            writer.u16(actor.as_u16()).map_err(write_error)?;
+        }
+        None => writer.u8(0).map_err(write_error)?,
+    }
+    match &audit.recorded_by {
+        Some(value) => {
+            writer.u8(1).map_err(write_error)?;
+            writer.str(value).map_err(write_error)?;
+        }
+        None => writer.u8(0).map_err(write_error)?,
+    }
+    match &audit.reason {
+        Some(value) => {
+            writer.u8(1).map_err(write_error)?;
+            writer.str(value).map_err(write_error)?;
+        }
+        None => writer.u8(0).map_err(write_error)?,
+    }
+    writer.i64(audit.created_at).map_err(write_error)?;
+    match audit.updated_at {
+        Some(value) => {
+            writer.u8(1).map_err(write_error)?;
+            writer.i64(value).map_err(write_error)?;
+        }
+        None => writer.u8(0).map_err(write_error)?,
+    }
+    Ok(())
+}
+
+fn read_optional_audit(
+    reader: &mut Reader<'_>,
+    max_string: u32,
+) -> Result<sage_db_types::persist::OptionalActorAudit, CheckpointError> {
+    let actor = match reader.u8().map_err(read_error)? {
+        0 => None,
+        1 => Some(
+            sage_db_types::persist::ActorOrigin::from_u16(reader.u16().map_err(read_error)?)
+                .ok_or_else(corrupt)?,
+        ),
+        _ => return Err(corrupt()),
+    };
+    let recorded_by = match reader.u8().map_err(read_error)? {
+        0 => None,
+        1 => Some(reader.str(max_string).map_err(read_error)?.to_string()),
+        _ => return Err(corrupt()),
+    };
+    let reason = match reader.u8().map_err(read_error)? {
+        0 => None,
+        1 => Some(reader.str(max_string).map_err(read_error)?.to_string()),
+        _ => return Err(corrupt()),
+    };
+    let created_at = reader.i64().map_err(read_error)?;
+    let updated_at = match reader.u8().map_err(read_error)? {
+        0 => None,
+        1 => Some(reader.i64().map_err(read_error)?),
+        _ => return Err(corrupt()),
+    };
+    Ok(sage_db_types::persist::OptionalActorAudit {
+        actor,
+        recorded_by,
+        reason,
+        created_at,
+        updated_at,
+    })
+}
+
+fn write_extensions(
+    writer: &mut Writer<'_>,
+    extensions: &sage_db_types::persist::Extensions,
+) -> Result<(), CheckpointError> {
+    writer.count(extensions.entries().len()).map_err(write_error)?;
+    for (key, value) in extensions.entries() {
+        writer.str(key).map_err(write_error)?;
+        writer.blob(value).map_err(write_error)?;
+    }
+    Ok(())
+}
+
+fn read_extensions(
+    reader: &mut Reader<'_>,
+    max_string: u32,
+) -> Result<sage_db_types::persist::Extensions, CheckpointError> {
+    let count = reader.count(u32::MAX).map_err(read_error)? as usize;
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(count)
+        .map_err(|_| CheckpointError::Allocation {
+            requested: count.saturating_mul(32),
+        })?;
+    for _ in 0..count {
+        let key = reader.str(max_string).map_err(read_error)?.to_string();
+        let value = reader.blob(max_string).map_err(read_error)?.to_vec();
+        entries.push((key, value));
+    }
+    let mut extensions = sage_db_types::persist::Extensions::new();
+    for (key, value) in entries {
+        extensions.insert(&key, value).map_err(|_| corrupt())?;
+    }
+    Ok(extensions)
 }
 
 /// Whether a checkpoint still describes the version and digests the reader observed.
@@ -476,6 +783,41 @@ mod tests {
             imports: vec![],
             watermarks: vec![],
             blobs: vec![[0x11; 32], [0x22; 32]],
+            metadata: sage_db_types::persist::KbMetadataRecord {
+                revision: sage_db_types::identity::RecordRevision::FIRST,
+                kb_uuid: KbUuid::from_bytes([7; 16]),
+                slug: "kb".to_owned(),
+                name: "KB".to_owned(),
+                description: "d".to_owned(),
+                domains: vec!["engineering".to_owned()],
+                legacy_frontier_ref: None,
+                audit: sage_db_types::persist::OptionalActorAudit {
+                    actor: None,
+                    recorded_by: None,
+                    reason: None,
+                    created_at: 1,
+                    updated_at: None,
+                },
+                extensions: sage_db_types::persist::Extensions::new(),
+                changed_fields: None,
+            },
+            rules: sage_db_types::persist::RuleConfigRecord {
+                revision: sage_db_types::identity::RecordRevision::FIRST,
+                profile: sage_db_types::relation::RuleProfile::FormalV1,
+                from_profile: None,
+                rules_digest: [5; 32],
+                rules_ref: [6; 32],
+                dry_run_report_ref: None,
+                audit: sage_db_types::persist::OptionalActorAudit {
+                    actor: None,
+                    recorded_by: None,
+                    reason: None,
+                    created_at: 1,
+                    updated_at: None,
+                },
+                extensions: sage_db_types::persist::Extensions::new(),
+                changed_fields: None,
+            },
         }
     }
 
@@ -498,6 +840,28 @@ mod tests {
         let checkpoint = sample();
         let decoded = decode_checkpoint(&encode(&checkpoint), 1 << 20, &mut Open).unwrap();
         assert_eq!(decoded.events, checkpoint.events);
+    }
+
+    #[test]
+    fn metadata_round_trips_alone() {
+        let checkpoint = sample();
+        let mut out = Vec::new();
+        write_metadata(&mut Writer::new(&mut out, &mut Open), &checkpoint.metadata).unwrap();
+        let mut reader = Reader::new(&out);
+        let back = read_metadata(&mut reader, 1024).unwrap();
+        assert_eq!(back, checkpoint.metadata);
+        assert!(reader.is_empty(), "the reader consumed every byte");
+    }
+
+    #[test]
+    fn rules_round_trip_alone() {
+        let checkpoint = sample();
+        let mut out = Vec::new();
+        write_rules(&mut Writer::new(&mut out, &mut Open), &checkpoint.rules).unwrap();
+        let mut reader = Reader::new(&out);
+        let back = read_rules(&mut reader, 1024).unwrap();
+        assert_eq!(back, checkpoint.rules);
+        assert!(reader.is_empty());
     }
 
     #[test]

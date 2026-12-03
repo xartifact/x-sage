@@ -2881,6 +2881,8 @@ impl SelectedStart {
             imports: &self.checkpoint.imports,
             watermarks: &self.checkpoint.watermarks,
             blobs: &self.checkpoint.blobs,
+            metadata: &self.checkpoint.metadata,
+            rules: &self.checkpoint.rules,
         }
     }
 }

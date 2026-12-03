@@ -225,6 +225,41 @@ fn a_stale_checkpoint_is_discarded_and_replay_is_unchanged() {
         imports: Vec::new(),
         watermarks: Vec::new(),
         blobs: Vec::new(),
+        metadata: sage_db_types::persist::KbMetadataRecord {
+            revision: sage_db_types::identity::RecordRevision::FIRST,
+            kb_uuid: uuid(),
+            slug: "kb".to_owned(),
+            name: "KB".to_owned(),
+            description: "d".to_owned(),
+            domains: vec!["engineering".to_owned()],
+            legacy_frontier_ref: None,
+            audit: sage_db_types::persist::OptionalActorAudit {
+                actor: None,
+                recorded_by: None,
+                reason: None,
+                created_at: 1,
+                updated_at: None,
+            },
+            extensions: sage_db_types::persist::Extensions::new(),
+            changed_fields: None,
+        },
+        rules: sage_db_types::persist::RuleConfigRecord {
+            revision: sage_db_types::identity::RecordRevision::FIRST,
+            profile: RuleProfile::FormalV1,
+            from_profile: None,
+            rules_digest: [5; 32],
+            rules_ref: [6; 32],
+            dry_run_report_ref: None,
+            audit: sage_db_types::persist::OptionalActorAudit {
+                actor: None,
+                recorded_by: None,
+                reason: None,
+                created_at: 1,
+                updated_at: None,
+            },
+            extensions: sage_db_types::persist::Extensions::new(),
+            changed_fields: None,
+        },
     };
     let mut out = Vec::new();
     sage_db_format::checkpoint::encode_checkpoint(&stale, &mut out, 4096, 1 << 20, &mut ledger)
@@ -272,6 +307,41 @@ fn a_matching_checkpoint_opens_to_the_same_state() {
         imports: Vec::new(),
         watermarks: Vec::new(),
         blobs: Vec::new(),
+        metadata: sage_db_types::persist::KbMetadataRecord {
+            revision: sage_db_types::identity::RecordRevision::FIRST,
+            kb_uuid: uuid(),
+            slug: "kb".to_owned(),
+            name: "KB".to_owned(),
+            description: "d".to_owned(),
+            domains: vec!["engineering".to_owned()],
+            legacy_frontier_ref: None,
+            audit: sage_db_types::persist::OptionalActorAudit {
+                actor: None,
+                recorded_by: None,
+                reason: None,
+                created_at: 1,
+                updated_at: None,
+            },
+            extensions: sage_db_types::persist::Extensions::new(),
+            changed_fields: None,
+        },
+        rules: sage_db_types::persist::RuleConfigRecord {
+            revision: sage_db_types::identity::RecordRevision::FIRST,
+            profile: RuleProfile::FormalV1,
+            from_profile: None,
+            rules_digest: [5; 32],
+            rules_ref: [6; 32],
+            dry_run_report_ref: None,
+            audit: sage_db_types::persist::OptionalActorAudit {
+                actor: None,
+                recorded_by: None,
+                reason: None,
+                created_at: 1,
+                updated_at: None,
+            },
+            extensions: sage_db_types::persist::Extensions::new(),
+            changed_fields: None,
+        },
     };
     let mut out = Vec::new();
     sage_db_format::checkpoint::encode_checkpoint(&unusable, &mut out, 4096, 1 << 20, &mut ledger)
