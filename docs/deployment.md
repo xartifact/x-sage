@@ -131,3 +131,174 @@ curl -s https://x-sage.ts.xartifact.dev/api/viz | jq '.meta'
 若 `conceptCount` 正确而页面只显示少量节点，问题在筛选：可视化默认按 `LAYERS`
 渲染全部层级，筛选面板每层都显示对应数量。历史上默认只勾选 L0/L1，导致新概念
 （几乎都落在 L2/L3）看起来从未上线。
+
+### checkpoint 恢复失败（`StateDigestMismatch`）
+
+生产 root 打不开，日志是：
+
+```
+sage-db-server: store reopen refused: Corrupt(StateDigestMismatch)
+```
+
+含义窄且明确：**重放链是好的，恢复出的记录集与 manifest 发布的 `state_digest` 不符。**
+不要先怀疑数据损坏，也不要清空 checkpoint 了事——清空只是让每次重启退回 27 s 全量重放，
+把缺陷藏起来。
+
+#### 为什么这个检查容易漏
+
+打开时有两道独立的检查，只有第二道会真的失败：
+
+| 检查 | 位置 | 比什么 | 能否发现坏投影 |
+|---|---|---|---|
+| 选择 | `checkpoint::select` | checkpoint **自己记录的** 4 个 digest vs 该版本 manifest | 不能。写入时记录的 digest 就是写入时的真相 |
+| 重放校验 | `handle::replay_collecting` | 从**恢复出的记录**重算 `state_digest` vs manifest | 能。这正是失败的地方 |
+
+所以「`select` 选中了、`digestMatches` 却是 false」是合法且常见的状态。逐 kind 对比必须比
+**恢复集 vs 重放集**，而重放集要单独取——比两遍同一条代码路径只会恒等，白跑。
+
+#### 三个诊断命令
+
+都在 `sage-db-admin` 里（`sage-db/crates/migrate/src/bin/sage-db-admin.rs`）。
+**全部只读，先在生产 root 的副本上跑**：
+
+```bash
+S=$HOME/.local/share/x-sage-release-candidates/prod-YYYYMMDD-XXXX
+T=$HOME/diag && rm -rf "$T" && mkdir -p "$T" && cp -a "$S/native-state-root" "$T/root"
+```
+
+**1. `diagnose-projection ROOT`** — 逐条 diff，不需要磁盘上有 checkpoint
+
+在内存里构造「当前 fold 会产出的投影」，走真实 codec 编解码，再和重放集逐条比较：
+
+```bash
+sage-db-admin diagnose-projection "$T/root"
+# {"differences":0}
+```
+
+零差异说明 `record_image` → `project_event` 对真实数据保真，问题不在编码器。
+有差异时每行输出一条 `{kind, keyHex, chainBodyLen, projectionBodyLen, chainRevision, projectionRevision}`。
+
+**2. `publish-checkpoint ROOT`** — 决定性一步：恢复集摘要 vs manifest 摘要
+
+在副本上按提交的方式发布一个投影，然后**像 open 一样重开**，把两侧摘要都打出来：
+
+```bash
+sage-db-admin publish-checkpoint "$T/root" | tail -1 | jq
+```
+
+```json
+{
+  "mode": "projection", "version": 1080, "entries": 1626,
+  "candidates": 2, "discarded": 0,
+  "metadataRevision": 4, "rulesRevision": 1,
+  "restoredStateDigest": "e86987ea...",
+  "publishedStateDigest": "e86987ea...",
+  "chainStateDigest":    "e86987ea...",
+  "digestMatches": true,
+  "chainMatches": true
+}
+```
+
+三个字段的判读：
+
+| 字段 | 含义 |
+|---|---|
+| `digestMatches` | 恢复集 vs **checkpoint 记录的** digest。false = 恢复出的字节不对 |
+| `chainMatches` | 恢复集 vs **全量重放算出的** digest。false = 两侧投影规则不同 |
+| `restoredStateDigest` / `chainStateDigest` | 两者都是 `66478f…` 与 `8b3c29…` 这种不同值时，即为缺陷现场 |
+
+**3. 逐 kind 定位到具体记录族**
+
+上面命令的另外两个字段就是二分工具——按 `StateKind` 分别算摘要：
+
+```bash
+sage-db-admin publish-checkpoint "$T/root" | tail -1 > /tmp/d.json
+jq -c '.byKind'      /tmp/d.json   # 恢复集
+jq -c '.chainByKind' /tmp/d.json   # 重放集
+```
+
+```json
+[{"kind":1,"restored":247,"restoredDigest":"abfc757e…"},
+ {"kind":2,"restored":891,"restoredDigest":"bb299f59…"},
+ {"kind":7,"restored":445,"restoredDigest":"6f0be131…"},
+ {"kind":8,"restored":30, "restoredDigest":"54e254f9…"},
+ {"kind":9,"restored":10, "restoredDigest":"080b6cbf…"},
+ {"kind":12,"restored":1, "restoredDigest":"a4b4fced…"},
+ {"kind":13,"restored":1, "restoredDigest":"361a5de4…"}]
+```
+
+`chainByKind` 的形状相同（键是 `chain` / `chainDigest`）。两侧同 `kind` 对齐后，
+上面这组对应的是 v1074 的缺陷现场：**只有 kind 12 不相等**——
+重放侧是 `25144c1e…`，恢复侧是 `a4b4fced…`，其余 6 族逐一相同。
+
+`kind` 编号（`persist.rs` 的 `StateKind`）：
+
+| kind | 记录族 | kind | 记录族 |
+|---|---|---|---|
+| 1 | Term | 8 | FrontierEntry |
+| 2 | Assertion | 9 | SessionCheckpoint |
+| 3 | Claim | 10 | Asset |
+| 4 | Evidence | 11 | Model |
+| 5 | EvidenceLink | 12 | **KbMetadata**（单例） |
+| 6 | Vector | 13 | **RuleConfig**（单例） |
+| 7 | Proposal | | |
+
+把两侧同 `kind` 的行对齐，唯一不相等的那个就是缺陷族。单例（12/13）两个编号各自只有 1 条，
+命中即定位到具体函数。
+
+#### 已知案例：kind 12，`KbMetadata` rev 4
+
+2026-12 的生产故障正是这样定出来的：kind 1/2/7/8/9/13 逐一相等，只有 kind 12 不同。
+
+根因是**单例 body 的构造规则在两侧不一致**：
+
+| 侧 | 调用 | 保留字段 |
+|---|---|---|
+| 重放 | `project_event` → `canonical_body(tag, None)` | 全部，只剔 tag 1 和 13 |
+| 恢复 | `metadata_entry` → `singleton_body(…, GENESIS_KB_TAGS)` | 只剩 Genesis 白名单 |
+
+`metadata_revision = 4` 走的是 rev > 1 的 `singleton_body` 路径，白名单把 `recorded_by`、
+`actor_origin`、`updated_at`、`legacy_frontier_ref` 全部丢弃，body 字节不同 → 摘要不同。
+`RuleConfig` 是同一处代码，只是它的 `rules_revision = 1`，走手写的 genesis 路径，恰好没触发。
+
+状态体只有一个定义——「完整 after-image 减 tag 1 和 13」——白名单是与之冲突的第二个意见。
+`singleton_body` 已去掉 `allowed` 参数，回归测试
+`checkpoint::singleton_body_tests::an_updated_metadata_body_matches_its_replayed_projection`
+直接断言 `metadata_entry` 与 `project_event` 的 body 字节相等。
+
+**判据速记**：`metadataRevision` / `rulesRevision` 大于 1，又出现 kind 12 或 13 不符，
+就是这个缺陷的形状。
+
+#### 修完之后必须验证的三件事
+
+在副本上，缺一不可：
+
+```bash
+# 1. 摘要两侧一致
+sage-db-admin publish-checkpoint "$T/root" | tail -1 | jq '{digestMatches,chainMatches}'
+# {"digestMatches":true,"chainMatches":true}
+
+# 2. 重启真的加速（应 < 1 s，而非 27 s 重放）
+# 3. 数据完好
+curl -s https://x-sage.ts.xartifact.dev/api/validate?graph=true | jq '{total,failed,valid}'
+```
+
+第 2 项是部署的全部意义：checkpoint 存在但未被选中时，启动仍然是 27 s，而
+`candidates`/`discarded` 会直接告诉你选没选中。只改代码不看这个数字，等于没验证。
+
+#### 部署时的两个坑
+
+生产单元 `ExecStartPre` 会跑 `sha256sum --check --strict $S/server.sha256`，它有两个前提：
+
+- 校验文件里必须是**绝对路径**。写成 `sage-db-server` 会报
+  `No such file or directory`，因为 `ExecStartPre` 不在 `$S` 下执行。
+  生成方式：`sha256sum $S/sage-db-server > $S/server.sha256`
+- 换二进制后必须**同时**重写 `server.sha256`，否则服务起不来。
+
+`SAGE_DB_SOURCE_IDENTITY` 是 `option_env!` 编译期常量。cargo 不会因环境变量变化重编，
+改它要先 `touch crates/server/src/main.rs` 再构建，否则二进制里烧的是旧值，启动时报
+`build with SAGE_DB_SOURCE_IDENTITY set to the source manifest digest`。
+
+sage-db 起来后 Bun 容器可能仍在重启循环（它在 sage-db 就绪前探测 `127.0.0.1:3901` 失败，
+而 `unless-stopped` 会一直重试）。确认宿主 `curl 127.0.0.1:3901/api/health` 通之后
+`docker restart x-sage-native-production-bun-1` 即可。
