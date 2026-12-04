@@ -1840,8 +1840,6 @@ pub enum ReopenDiagnosis {
         discarded: usize,
         /// Records the restore produced.
         entries: usize,
-        /// Records per state kind.
-        by_kind: Vec<(u16, usize)>,
         /// `state_digest` recomputed from the restored records.
         restored_state_digest: [u8; 32],
         /// `state_digest` the projection recorded, which the manifest vouched for.
@@ -1918,10 +1916,6 @@ pub fn diagnose_selected_restore<F: FileSystem>(
             .unwrap_or_default()
     };
     let chain_state_digest = chain_state_digest_of(fs, root, checkpoint.version, limits, ledger)?;
-    let mut by_kind: std::collections::BTreeMap<u16, usize> = std::collections::BTreeMap::new();
-    for entry in &restored {
-        *by_kind.entry(entry.kind).or_insert(0) += 1;
-    }
 
     // The decisive comparison: the digest the restore produces against the one the manifest at the
     // projection's version published. Selection only checks that the checkpoint's OWN recorded
@@ -1952,7 +1946,6 @@ pub fn diagnose_selected_restore<F: FileSystem>(
         candidates: selected.candidates,
         discarded: selected.discarded,
         entries: set.entries().len(),
-        by_kind: by_kind.into_iter().collect(),
         restored_state_digest: restored_digest,
         published_state_digest: published.state,
         chain_state_digest,

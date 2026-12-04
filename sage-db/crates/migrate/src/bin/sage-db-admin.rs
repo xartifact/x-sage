@@ -49,9 +49,13 @@ incremental state root, and publishes the result into NEW_ROOT. ROOT is only rea
 NEW_ROOT must not exist. Stop any process holding ROOT first: the migration takes no
 lock, so a concurrent writer could commit a version it would not see.
 
-diagnose-projection compares the newest checkpoint on ROOT against a full replay of the
-same version and prints every differing record. It publishes nothing; use it to find why a
-projection fails its digest check instead of reading a digest value.";
+diagnose-projection builds the projection a checkpoint would hold for ROOT's tip, decodes it
+through the real checkpoint codec, and prints every record whose projection differs from the
+one a full replay derives. It publishes nothing and needs no checkpoint on disk.
+
+publish-checkpoint publishes a projection at ROOT's tip, then reopens the way an open does and
+prints the digests both sides produce. Run it on a COPY of a root to reproduce an open failure
+without touching the live one.";
 const LIMITS: Limits = Limits::V1;
 const INPUT_LIMITS: MappingLimits = MappingLimits {
     max_plan_bytes: 16 * 1024 * 1024,
@@ -553,7 +557,6 @@ fn publish_checkpoint(arguments: &[String]) -> Result<(), String> {
             candidates,
             discarded,
             entries,
-            by_kind,
             restored_state_digest,
             published_state_digest,
             chain_state_digest,
@@ -569,7 +572,6 @@ fn publish_checkpoint(arguments: &[String]) -> Result<(), String> {
                 "candidates": candidates,
                 "discarded": discarded,
                 "entries": entries,
-                "byKind": by_kind,
                 "restoredStateDigest": restored_state_digest.iter().map(|b| format!("{b:02x}")).collect::<String>(),
                 "publishedStateDigest": published_state_digest.iter().map(|b| format!("{b:02x}")).collect::<String>(),
                 "digestMatches": restored_state_digest == published_state_digest,
