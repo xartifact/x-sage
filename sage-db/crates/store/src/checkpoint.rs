@@ -629,44 +629,93 @@ pub fn entries_from_checkpoint(
     // Genesis partition, and tag 1 / 13 are omitted for the same reason a projection omits them
     // everywhere: the key is the entry's own and `changed_fields` is reconstructible.
     let mut entries = entries;
-    entries.push(singleton_entry(sage_db_types::persist::StateKind::KbMetadata as u16, Vec::new(), start.metadata.revision.get(), metadata_body(start.metadata)?)?);
-    entries.push(singleton_entry(sage_db_types::persist::StateKind::RuleConfig as u16, Vec::new(), start.rules.revision.get(), rules_body(start.rules)?)?);
+    entries.push(metadata_entry(start.metadata, ledger)?);
+    entries.push(rules_entry(start.rules, ledger)?);
     entries.sort_by(|a, b| (a.kind, a.key.as_slice()).cmp(&(b.kind, b.key.as_slice())));
     Ok(entries)
 }
 
-fn singleton_entry(
-    kind: u16,
-    key: Vec<u8>,
-    revision: u64,
-    body: Vec<u8>,
+/// The `StateEntry` a `KbMetadata` singleton projects to.
+///
+/// The body is produced by the registered writer plus the projection's own rules, not written by
+/// hand. A hand-written subset was the defect that took production down: the event also carries
+/// `recorded_by`, `actor_origin`, `updated_at`, `changed_fields` and `legacy_frontier_ref`, and
+/// omitting them made the body disagree with the digest the manifest published.
+fn metadata_entry(
+    record: &sage_db_types::persist::KbMetadataRecord,
+    ledger: &mut dyn crate::lease::LeaseLedger,
 ) -> Result<StateEntry, OpenRefusal> {
+    use sage_db_format::projection::{ProjectionError, singleton_body};
+    use sage_db_format::wire::Writer;
+
+    // Revision 1 was established by `Genesis`, which has no standalone update event, so the
+    // writer refuses it. That is the ordinary state of a KB whose metadata was never edited, not
+    // an error: the body is built from the same field partition `project_genesis` uses.
+    if record.revision == sage_db_types::identity::RecordRevision::FIRST {
+        return genesis_metadata_entry(record);
+    }
+    let mut image = Vec::new();
+    {
+        let mut writer = Writer::new(&mut image, ledger);
+        sage_db_format::natural::write_kb_metadata(&mut writer, record).map_err(|_| {
+            OpenRefusal::Unsupported(crate::open::UnsupportedReason::UnencodableRecordKind {
+                kind: "KbMetadata event",
+            })
+        })?;
+    }
+    let (revision, body) = singleton_body(
+        &image,
+        sage_db_types::persist::StateKind::KbMetadata as u16,
+        KB_METADATA_UPDATED,
+        GENESIS_KB_TAGS,
+        ledger,
+    )
+    .map_err(|error| match error {
+        ProjectionError::Budget(error) => {
+            OpenRefusal::Refused(sage_db_types::framing::Refusal::Budget(error))
+        }
+        ProjectionError::Stopped(stop) => {
+            OpenRefusal::Refused(sage_db_types::framing::Refusal::Stopped(stop))
+        }
+        ProjectionError::Allocation { requested } => {
+            OpenRefusal::Refused(sage_db_types::framing::Refusal::Allocation { requested })
+        }
+        _ => OpenRefusal::Unsupported(crate::open::UnsupportedReason::UnencodableRecordKind {
+            kind: "KbMetadata body",
+        }),
+    })?;
     Ok(StateEntry {
-        kind,
-        key,
+        kind: sage_db_types::persist::StateKind::KbMetadata as u16,
+        key: Vec::new(),
         revision,
         body,
     })
 }
 
-/// The canonical body of the `KbMetadata` singleton: tags `2, 7, 8, 14, 144, 145, 146, 147, 148`.
-fn metadata_body(
+/// Both singleton entries, for tests that compare them against `project_event`.
+///
+/// Exposed rather than reached through `entries_from_checkpoint` because that function also needs
+/// a full `ReplayStart`, which would make the comparison test a second, weaker implementation of
+/// the thing it checks.
+#[doc(hidden)]
+pub fn singleton_entries_for_test(
+    metadata: &sage_db_types::persist::KbMetadataRecord,
+    rules: &sage_db_types::persist::RuleConfigRecord,
+    ledger: &mut dyn crate::lease::LeaseLedger,
+) -> Result<Vec<StateEntry>, OpenRefusal> {
+    Ok(vec![metadata_entry(metadata, ledger)?, rules_entry(rules, ledger)?])
+}
+
+/// The `StateEntry` a revision-1 `KbMetadata` projects to.
+///
+/// Built directly rather than through `write_kb_metadata`, which refuses revision 1 because that
+/// revision belongs to `Genesis`. The field set is `storage-digests §4.4.6`'s metadata partition,
+/// so the bytes match what a replay of `Genesis` produces.
+fn genesis_metadata_entry(
     record: &sage_db_types::persist::KbMetadataRecord,
-) -> Result<Vec<u8>, OpenRefusal> {
+) -> Result<StateEntry, OpenRefusal> {
     use sage_db_format::event::{EVENT_FLAG_REQUIRED, Field, write_event};
     use sage_db_format::wire::Writer;
-
-    let mut scratch = Vec::new();
-    let mut ledger = crate::lease::AttemptLedger::open(
-        SINGLETON_BODY_BUDGET,
-        SINGLETON_BODY_ENTRIES,
-        &SINGLETON_CONTROL,
-    )
-    .map_err(|_| {
-        OpenRefusal::Refused(sage_db_types::framing::Refusal::Allocation {
-            requested: SINGLETON_BODY_BUDGET as usize,
-        })
-    })?;
 
     let revision = record.revision.get().to_le_bytes();
     let created_at = record.audit.created_at.to_le_bytes();
@@ -677,6 +726,17 @@ fn metadata_body(
     for domain in &record.domains {
         domains.extend_from_slice(&length_prefixed(domain.as_bytes()));
     }
+    let reason = record
+        .audit
+        .reason
+        .as_deref()
+        .map(|text| length_prefixed(text.as_bytes()));
+
+    // Tag 14 appears only when it has entries, which is exactly what `write_genesis` does: an
+    // absent field and an empty map are different byte sequences, and the digest was computed from
+    // the one the original Genesis produced.
+    let extensions = (!record.extensions.entries().is_empty())
+        .then(|| encode_extensions(&record.extensions));
     let mut fields = vec![
         Field::new(2, &revision),
         Field::new(8, &created_at),
@@ -686,51 +746,32 @@ fn metadata_body(
         Field::new(147, &description),
         Field::new(148, &domains),
     ];
-    // Bound to a local: `Field` borrows, so a temporary would die before `write_event`.
+    if let Some(reason) = reason.as_ref() {
+        fields.push(Field::new(7, reason));
+    }
+    if let Some(extensions) = extensions.as_ref() {
+        fields.push(Field::new(14, extensions));
+    }
+    body_without_key_and_changed(&mut fields, 224, GENESIS_KB_TAGS, sage_db_types::persist::StateKind::KbMetadata as u16, record.revision.get())
+}
+
+/// The `StateEntry` a revision-1 `RuleConfig` projects to.
+fn genesis_rules_entry(
+    record: &sage_db_types::persist::RuleConfigRecord,
+) -> Result<StateEntry, OpenRefusal> {
+    use sage_db_format::event::Field;
+
+    let revision = record.revision.get().to_le_bytes();
+    let created_at = record.audit.created_at.to_le_bytes();
+    let profile = record.profile.as_u16().to_le_bytes();
     let reason = record
         .audit
         .reason
         .as_deref()
         .map(|text| length_prefixed(text.as_bytes()));
-    if let Some(reason) = reason.as_ref() {
-        fields.push(Field::new(7, reason));
-    }
-    if !record.extensions.entries().is_empty() {
-        return Err(OpenRefusal::Unsupported(
-            crate::open::UnsupportedReason::UnencodableRecordKind {
-                kind: "singleton extensions are not projected",
-            },
-        ));
-    }
-    fields.sort_by_key(|field| field.tag());
-    let mut writer = Writer::new(&mut scratch, &mut ledger);
-    write_event(&mut writer, 144, EVENT_FLAG_REQUIRED, &fields).map_err(|_| {
-        OpenRefusal::Unsupported(crate::open::UnsupportedReason::UnencodableRecordKind {
-            kind: "KbMetadata body",
-        })
-    })?;
-    scratch.drain(..6);
-    Ok(scratch)
-}
 
-/// The canonical body of the `RuleConfig` singleton: tags `2, 7, 8, 163, 166, 196`.
-fn rules_body(record: &sage_db_types::persist::RuleConfigRecord) -> Result<Vec<u8>, OpenRefusal> {
-    use sage_db_format::event::{EVENT_FLAG_REQUIRED, Field, write_event};
-    use sage_db_format::wire::Writer;
-
-    let mut ledger = crate::lease::AttemptLedger::open(
-        SINGLETON_BODY_BUDGET,
-        SINGLETON_BODY_ENTRIES,
-        &SINGLETON_CONTROL,
-    )
-    .map_err(|_| {
-        OpenRefusal::Refused(sage_db_types::framing::Refusal::Allocation {
-            requested: SINGLETON_BODY_BUDGET as usize,
-        })
-    })?;
-    let revision = record.revision.get().to_le_bytes();
-    let created_at = record.audit.created_at.to_le_bytes();
-    let profile = record.profile.as_u16().to_le_bytes();
+    let extensions = (!record.extensions.entries().is_empty())
+        .then(|| encode_extensions(&record.extensions));
     let mut fields = vec![
         Field::new(2, &revision),
         Field::new(8, &created_at),
@@ -738,43 +779,148 @@ fn rules_body(record: &sage_db_types::persist::RuleConfigRecord) -> Result<Vec<u
         Field::new(166, &record.rules_ref),
         Field::new(196, &profile),
     ];
-    let reason = record
-        .audit
-        .reason
-        .as_deref()
-        .map(|text| length_prefixed(text.as_bytes()));
     if let Some(reason) = reason.as_ref() {
         fields.push(Field::new(7, reason));
     }
-    if !record.extensions.entries().is_empty() {
+    if let Some(extensions) = extensions.as_ref() {
+        fields.push(Field::new(14, extensions));
+    }
+    body_without_key_and_changed(&mut fields, 224, GENESIS_RULES_TAGS, sage_db_types::persist::StateKind::RuleConfig as u16, record.revision.get())
+}
+
+/// Encode `fields` as an event, then strip the header and every tag the body must omit.
+///
+/// The projection omits tag 1 (`record_key`, which is the entry's own) and tag 13
+/// (`changed_fields`, reconstructible). Applying the same rule here is what keeps a
+/// checkpoint-built body byte-identical to a replayed one.
+fn body_without_key_and_changed(
+    fields: &mut Vec<sage_db_format::event::Field<'_>>,
+    event_tag: u16,
+    allowed: &[u16],
+    kind: u16,
+    revision: u64,
+) -> Result<StateEntry, OpenRefusal> {
+    use sage_db_format::event::{EVENT_FLAG_REQUIRED, Field, write_event};
+    use sage_db_format::wire::Writer;
+
+    fields.sort_by_key(|field| field.tag());
+    let kept: Vec<Field<'_>> = fields
+        .iter()
+        .copied()
+        .filter(|field| allowed.contains(&field.tag()))
+        .collect();
+    let mut scratch = Vec::new();
+    let mut ledger = crate::lease::AttemptLedger::open(1 << 20, 4096, &SINGLETON_CONTROL)
+        .map_err(|_| {
+            OpenRefusal::Refused(sage_db_types::framing::Refusal::Allocation { requested: 1 << 20 })
+        })?;
+    let mut writer = Writer::new(&mut scratch, &mut ledger);
+    write_event(&mut writer, event_tag, EVENT_FLAG_REQUIRED, &kept).map_err(|_| {
+        OpenRefusal::Unsupported(crate::open::UnsupportedReason::UnencodableRecordKind {
+            kind: "singleton body",
+        })
+    })?;
+    // `write_event` emits `tag:u16 | flags:u16 | count:u16` before the fields.
+    if scratch.len() < 6 {
         return Err(OpenRefusal::Unsupported(
             crate::open::UnsupportedReason::UnencodableRecordKind {
-                kind: "singleton extensions are not projected",
+                kind: "singleton body",
             },
         ));
     }
-    fields.sort_by_key(|field| field.tag());
-    let mut scratch = Vec::new();
-    let mut writer = Writer::new(&mut scratch, &mut ledger);
-    write_event(&mut writer, 160, EVENT_FLAG_REQUIRED, &fields).map_err(|_| {
-        OpenRefusal::Unsupported(crate::open::UnsupportedReason::UnencodableRecordKind {
-            kind: "RuleConfig body",
-        })
-    })?;
     scratch.drain(..6);
-    Ok(scratch)
+    Ok(StateEntry {
+        kind,
+        key: Vec::new(),
+        revision,
+        body: scratch,
+    })
 }
 
+/// The canonical value of an `extensions` field: a count followed by sorted key/value pairs.
+///
+/// Written even when empty, because the projection keeps tag 14 in the body — the value cannot be
+/// reconstructed from anything else, so an absent field and an empty map are different facts.
+fn encode_extensions(extensions: &sage_db_types::persist::Extensions) -> Vec<u8> {
+    let mut out = (extensions.entries().len() as u32).to_le_bytes().to_vec();
+    for (key, value) in extensions.entries() {
+        out.extend_from_slice(&length_prefixed(key.as_bytes()));
+        out.extend_from_slice(&length_prefixed(value));
+    }
+    out
+}
+
+/// A canonical `u32` length prefix followed by the bytes, which is how every string in a field
+/// value is encoded.
 fn length_prefixed(bytes: &[u8]) -> Vec<u8> {
     let mut out = (bytes.len() as u32).to_le_bytes().to_vec();
     out.extend_from_slice(bytes);
     out
 }
 
-const SINGLETON_BODY_BUDGET: u64 = 1 << 20;
-const SINGLETON_BODY_ENTRIES: u64 = 4096;
 static SINGLETON_CONTROL: sage_db_types::query::RunToCompletion =
     sage_db_types::query::RunToCompletion;
+
+/// The `StateEntry` a `RuleConfig` singleton projects to.
+fn rules_entry(
+    record: &sage_db_types::persist::RuleConfigRecord,
+    ledger: &mut dyn crate::lease::LeaseLedger,
+) -> Result<StateEntry, OpenRefusal> {
+    use sage_db_format::projection::{ProjectionError, singleton_body};
+    use sage_db_format::wire::Writer;
+
+    if record.revision == sage_db_types::identity::RecordRevision::FIRST {
+        return genesis_rules_entry(record);
+    }
+    let mut image = Vec::new();
+    {
+        let mut writer = Writer::new(&mut image, ledger);
+        sage_db_format::natural::write_rule_profile_changed(&mut writer, record).map_err(|_| {
+            OpenRefusal::Unsupported(crate::open::UnsupportedReason::UnencodableRecordKind {
+                kind: "RuleConfig event",
+            })
+        })?;
+    }
+    let (revision, body) = singleton_body(
+        &image,
+        sage_db_types::persist::StateKind::RuleConfig as u16,
+        RULE_PROFILE_CHANGED,
+        GENESIS_RULES_TAGS,
+        ledger,
+    )
+    .map_err(|error| match error {
+        ProjectionError::Budget(error) => {
+            OpenRefusal::Refused(sage_db_types::framing::Refusal::Budget(error))
+        }
+        ProjectionError::Stopped(stop) => {
+            OpenRefusal::Refused(sage_db_types::framing::Refusal::Stopped(stop))
+        }
+        ProjectionError::Allocation { requested } => {
+            OpenRefusal::Refused(sage_db_types::framing::Refusal::Allocation { requested })
+        }
+        _ => OpenRefusal::Unsupported(crate::open::UnsupportedReason::UnencodableRecordKind {
+            kind: "RuleConfig body",
+        }),
+    })?;
+    Ok(StateEntry {
+        kind: sage_db_types::persist::StateKind::RuleConfig as u16,
+        key: Vec::new(),
+        revision,
+        body,
+    })
+}
+
+/// The tag partition `storage-digests §4.4.6` assigns to the Genesis bodies.
+///
+/// Taken from the projection module rather than restated. A hand-copied list is exactly how the
+/// first version of this file lost tag 14 from the RuleConfig body, which made every projection
+/// disagree with the digest and took production down on reopen.
+const GENESIS_KB_TAGS: &[u16] = sage_db_format::projection::GENESIS_KB_TAGS;
+const GENESIS_RULES_TAGS: &[u16] = sage_db_format::projection::GENESIS_RULES_TAGS;
+
+const KB_METADATA_UPDATED: u16 = 144;
+const RULE_PROFILE_CHANGED: u16 = 160;
+
 
 /// Why a checkpoint was not published.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -956,4 +1102,153 @@ pub fn publish_for_fold<F: FileSystem>(
     let identity = Id128::from_bytes(bytes);
     publish(fs, root, families, &source, identity, limits, ledger)?;
     Ok(Some(identity))
+}
+
+#[cfg(test)]
+mod singleton_tests {
+    //! The singleton body a checkpoint builds must equal what `project_event` produces for the
+    //! `Genesis` the singletons came from.
+    //!
+    //! This is the property the production crash violated: a body built by one rule and a digest
+    //! published by another, and the KB would not reopen. Comparing bytes here means the field
+    //! partition cannot drift from the projection without a failure.
+
+    use super::*;
+    use sage_db_format::event::Field;
+    use sage_db_format::projection::project_event;
+    use sage_db_types::framing::FormatOutcome;
+    use sage_db_types::persist::{KbMetadataRecord, OptionalActorAudit, RuleConfigRecord};
+    use sage_db_types::query::QueryControl;
+
+    struct Open;
+
+    impl sage_db_types::ledger::SharedLedger for Open {
+        fn try_charge(&mut self, _b: u64) -> Result<(), sage_db_types::ledger::BudgetError> {
+            Ok(())
+        }
+        fn try_charge_entries(
+            &mut self,
+            _c: u64,
+        ) -> Result<(), sage_db_types::ledger::BudgetError> {
+            Ok(())
+        }
+        fn checkpoint(&mut self) -> Result<(), sage_db_types::query::ControlStop> {
+            sage_db_types::query::RunToCompletion.checkpoint()
+        }
+    }
+
+    fn ledger() -> crate::lease::AttemptLedger<'static> {
+        crate::lease::AttemptLedger::open(1 << 24, 4096, &SINGLETON_CONTROL).expect("ledger")
+    }
+
+    fn metadata() -> KbMetadataRecord {
+        KbMetadataRecord {
+            revision: sage_db_types::identity::RecordRevision::FIRST,
+            kb_uuid: sage_db_types::identity::KbUuid::from_bytes([0x5A; 16]),
+            slug: "kb-slug".to_owned(),
+            name: "KB Name".to_owned(),
+            description: "a description".to_owned(),
+            domains: vec!["engineering".to_owned(), "product".to_owned()],
+            legacy_frontier_ref: None,
+            audit: OptionalActorAudit {
+                actor: None,
+                recorded_by: None,
+                reason: Some("created by bootstrap".to_owned()),
+                created_at: 1_700_000_000_000_000,
+                updated_at: None,
+            },
+            extensions: sage_db_types::persist::Extensions::new(),
+            changed_fields: None,
+        }
+    }
+
+    fn rules() -> RuleConfigRecord {
+        RuleConfigRecord {
+            revision: sage_db_types::identity::RecordRevision::FIRST,
+            profile: sage_db_types::relation::RuleProfile::FormalV1,
+            from_profile: None,
+            rules_digest: [0x33; 32],
+            rules_ref: [0x44; 32],
+            dry_run_report_ref: None,
+            audit: OptionalActorAudit {
+                actor: None,
+                recorded_by: None,
+                reason: Some("created by bootstrap".to_owned()),
+                created_at: 1_700_000_000_000_000,
+                updated_at: None,
+            },
+            extensions: sage_db_types::persist::Extensions::new(),
+            changed_fields: None,
+        }
+    }
+
+    #[test]
+    fn the_checkpoint_body_equals_the_projected_body() {
+        let metadata = metadata();
+        let rules = rules();
+        let mut l = ledger();
+
+        // Every value the Genesis field stream carries, bound to locals because `Field` borrows.
+        let revision = 1u64.to_le_bytes();
+        let created_at = metadata.audit.created_at.to_le_bytes();
+        let reason = {
+            let text = metadata.audit.reason.as_deref().unwrap_or_default().as_bytes();
+            let mut value = (text.len() as u32).to_le_bytes().to_vec();
+            value.extend_from_slice(text);
+            value
+        };
+        // Absent, not empty: `write_genesis` omits tag 14 unless the map has entries, and the
+        // digest follows the bytes actually written.
+        let _ = 0u32;
+        let mut domains = (metadata.domains.len() as u32).to_le_bytes().to_vec();
+        for domain in &metadata.domains {
+            domains.extend_from_slice(&(domain.len() as u32).to_le_bytes());
+            domains.extend_from_slice(domain.as_bytes());
+        }
+        let mut slug = (metadata.slug.len() as u32).to_le_bytes().to_vec();
+        slug.extend_from_slice(metadata.slug.as_bytes());
+        let mut name = (metadata.name.len() as u32).to_le_bytes().to_vec();
+        name.extend_from_slice(metadata.name.as_bytes());
+        let mut description = (metadata.description.len() as u32).to_le_bytes().to_vec();
+        description.extend_from_slice(metadata.description.as_bytes());
+        let profile = rules.profile.as_u16().to_le_bytes();
+
+        let fields = vec![
+            Field::new(2, &revision),
+            Field::new(7, &reason),
+            Field::new(8, &created_at),
+            Field::new(144, metadata.kb_uuid.as_bytes()),
+            Field::new(145, &slug),
+            Field::new(146, &name),
+            Field::new(147, &description),
+            Field::new(148, &domains),
+            Field::new(163, &rules.rules_digest),
+            Field::new(166, &rules.rules_ref),
+            Field::new(196, &profile),
+        ];
+
+        let mut projected = Vec::new();
+        match project_event(224, &fields, &mut projected, &mut l) {
+            FormatOutcome::Ok(2) => {}
+            other => panic!("genesis must project two entries: {other:?}"),
+        }
+
+        let built = singleton_entries_for_test(&metadata, &rules, &mut l).expect("bodies");
+        assert_eq!(built.len(), 2, "two singletons");
+        let mut ours: Vec<_> = built.iter().collect();
+        ours.sort_by_key(|entry| entry.kind);
+        let mut theirs: Vec<_> = projected.iter().collect();
+        theirs.sort_by_key(|entry| entry.kind);
+        for (ours, theirs) in ours.iter().zip(theirs.iter()) {
+            assert_eq!(ours.kind, theirs.kind, "kind");
+            assert_eq!(ours.key, theirs.key, "key");
+            assert_eq!(ours.revision, theirs.revision, "revision");
+            assert_eq!(
+                ours.body, theirs.body,
+                "kind {}: the checkpoint body must equal the projected one byte for byte",
+                theirs.kind
+            );
+        }
+        let _ = Open;
+    }
 }

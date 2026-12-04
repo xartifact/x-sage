@@ -2900,10 +2900,10 @@ fn select_checkpoint_start<F: FileSystem>(
     limits: &Limits,
     ledger: &mut dyn crate::lease::LeaseLedger,
 ) -> Result<Option<SelectedStart>, crate::open::OpenRefusal> {
-    let tip = match observed.chain.first() {
-        Some(tip) => tip,
-        None => return Ok(None),
-    };
+    // A chain with no rows has nothing to project over.
+    if observed.chain.is_empty() {
+        return Ok(None);
+    }
     // The newest projection AT OR BELOW the tip. Requiring an exact tip match made the
     // accelerator almost never apply: a checkpoint is published at a version, and the very next
     // commit moves the tip past it. Replaying the tail from an older projection is exactly what

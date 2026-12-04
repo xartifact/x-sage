@@ -75,9 +75,9 @@ const KIND_KB_METADATA: u16 = 12;
 const KIND_RULE_CONFIG: u16 = 13;
 
 /// `storage-digests` §4.4.6: the tags that enter the **KbMetadata** body of a Genesis event.
-const GENESIS_KB_TAGS: &[u16] = &[2, 7, 8, 14, 144, 145, 146, 147, 148];
+pub const GENESIS_KB_TAGS: &[u16] = &[2, 7, 8, 14, 144, 145, 146, 147, 148];
 /// §4.4.6: the tags that enter the **RuleConfig** body. `163` is here and only here.
-const GENESIS_RULES_TAGS: &[u16] = &[2, 7, 8, 14, 160, 161, 162, 163, 166, 196];
+pub const GENESIS_RULES_TAGS: &[u16] = &[2, 7, 8, 14, 160, 161, 162, 163, 166, 196];
 /// §4.4.6: tags deliberately present in **both** Genesis bodies, byte-identical.
 const GENESIS_SHARED_TAGS: &[u16] = &[TAG_REVISION, TAG_REASON, TAG_CREATED_AT, TAG_EXTENSIONS];
 
@@ -206,6 +206,47 @@ pub fn project_event(
             Err(error) => projection_outcome(error),
         },
     }
+}
+
+/// The canonical `StateEntry` a singleton record projects to.
+///
+/// Exists because a checkpoint cannot express the singletons as event images — their revisions
+/// advance independently, so no registered event reproduces the pair — yet the `state_digest` body
+/// for each is still defined as "that record's complete after-image, minus tags 1 and 13". This
+/// produces exactly that: the registered writer builds the event, and the same projection rules
+/// that every other record goes through strip the two omitted tags.
+///
+/// Hand-writing the body instead was the actual defect that took production down: the event
+/// carries `recorded_by`, `actor_origin`, `updated_at`, `changed_fields` and `legacy_frontier_ref`,
+/// and a manual subset produced bytes that disagreed with the digest the manifest published.
+///
+/// # Errors
+///
+/// [`ProjectionError`] as [`project_event`]: a refusal stays a refusal, and a writer that refuses
+/// its own record is an internal divergence rather than a data verdict.
+pub fn singleton_body(
+    image: &[u8],
+    kind: u16,
+    event_tag: u16,
+    allowed: &[u16],
+    ledger: &mut dyn SharedLedger,
+) -> Result<(u64, Vec<u8>), ProjectionError> {
+    // The record's own revision is read from the bytes the writer produced, so this function
+    // cannot disagree with it about which revision the body describes.
+    if image.len() < 6 {
+        return Err(ProjectionError::MalformedFields { tag: event_tag });
+    }
+    ledger.checkpoint()?;
+    let mut reader = crate::wire::Reader::new(image);
+    let tag = reader.peek_event_tag().map_err(|_| ProjectionError::MalformedFields { tag: event_tag })?;
+    if tag != event_tag {
+        return Err(ProjectionError::MalformedFields { tag: event_tag });
+    }
+    let event = crate::event::read_event(&mut reader, ledger)
+        .map_err(|_| ProjectionError::MalformedFields { tag: event_tag })?;
+    let revision = entry_revision(kind, event_tag, event.fields())?;
+    let body = canonical_body(event_tag, event.fields(), Some(allowed), ledger)?;
+    Ok((revision, body))
 }
 
 /// Map a projection failure onto the boundary: refusals stay refusals.
