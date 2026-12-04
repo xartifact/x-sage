@@ -37,6 +37,8 @@ sage-db-admin import ROOT KB_UUID PLAN ARCHIVE PLAN_SHA256 SOURCE_SHA256 SESSION
 sage-db-admin backup ROOT KB_UUID ARTIFACT [VERSION]
 sage-db-admin restore ARTIFACT KB_UUID NEW_ROOT
 sage-db-admin migrate-state-root ROOT NEW_ROOT
+sage-db-admin diagnose-projection ROOT
+sage-db-admin publish-checkpoint ROOT
 
 ROOT, ARTIFACT and NEW_ROOT are absolute filesystem paths. Import and restore
 require fresh roots on a qualified filesystem. Stop any process holding ROOT
@@ -45,7 +47,11 @@ before backing it up. Import takes an independently verified archive and plan.
 migrate-state-root rewrites the committed chain so every manifest also publishes the
 incremental state root, and publishes the result into NEW_ROOT. ROOT is only read.
 NEW_ROOT must not exist. Stop any process holding ROOT first: the migration takes no
-lock, so a concurrent writer could commit a version it would not see.";
+lock, so a concurrent writer could commit a version it would not see.
+
+diagnose-projection compares the newest checkpoint on ROOT against a full replay of the
+same version and prints every differing record. It publishes nothing; use it to find why a
+projection fails its digest check instead of reading a digest value.";
 const LIMITS: Limits = Limits::V1;
 const INPUT_LIMITS: MappingLimits = MappingLimits {
     max_plan_bytes: 16 * 1024 * 1024,
@@ -510,6 +516,128 @@ fn migrate_state_root(arguments: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn publish_checkpoint(arguments: &[String]) -> Result<(), String> {
+    let [root] = arguments else {
+        return Err(HELP.into());
+    };
+    let root = Path::new(root);
+    let fs = filesystem(root).map_err(|e| format!("filesystem: {e}"))?;
+    let dir = fs.open_root(root).map_err(|e| error("open root", e))?;
+    let control = RunToCompletion;
+    let mut l = AttemptLedger::open(
+        sage_db_store::migrate::MIGRATION_CHAIN_BYTES,
+        sage_db_store::migrate::MIGRATION_CHAIN_ENTRIES,
+        &control,
+    )
+    .map_err(|e| error("publish ledger", e))?;
+    let published =
+        sage_db_store::checkpoint::publish_at_tip(&fs, &dir, &Limits::V1, &mut l)
+            .map_err(|e| error("publish", e))?;
+    println!(
+        "{}",
+        serde_json::json!({"published": published.is_some()})
+    );
+
+    // Now read it back the way an open does: observe the chain, select a projection, restore it.
+    // If selection refuses, the restart would replay; if selection accepts and the restored set
+    // disagrees, the restart fails with `StateDigestMismatch` — which is the fault being chased.
+    let reopened = sage_db_store::checkpoint::diagnose_selected_restore(&fs, &dir, &Limits::V1, &mut l)
+        .map_err(|e| error("reopen", e))?;
+    match reopened {
+        sage_db_store::checkpoint::ReopenDiagnosis::Replayed { unavailable } => println!(
+            "{}",
+            serde_json::json!({"mode": "replayed", "unavailable": unavailable})
+        ),
+        sage_db_store::checkpoint::ReopenDiagnosis::Projection {
+            version,
+            candidates,
+            discarded,
+            entries,
+            by_kind,
+            restored_state_digest,
+            published_state_digest,
+            chain_state_digest,
+            by_kind_digest,
+            chain_by_kind_digest,
+            metadata_revision,
+            rules_revision,
+        } => println!(
+            "{}",
+            serde_json::json!({
+                "mode": "projection",
+                "version": version,
+                "candidates": candidates,
+                "discarded": discarded,
+                "entries": entries,
+                "byKind": by_kind,
+                "restoredStateDigest": restored_state_digest.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                "publishedStateDigest": published_state_digest.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                "digestMatches": restored_state_digest == published_state_digest,
+                "chainStateDigest": chain_state_digest.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                "chainMatches": restored_state_digest == chain_state_digest,
+                "metadataRevision": metadata_revision,
+                "rulesRevision": rules_revision,
+                "byKind": by_kind_digest.iter().map(|(kind, count, digest)| serde_json::json!({
+                    "kind": kind,
+                    "restored": count,
+                    "restoredDigest": digest.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                })).collect::<Vec<_>>(),
+                "chainByKind": chain_by_kind_digest.iter().map(|(kind, count, digest)| serde_json::json!({
+                    "kind": kind,
+                    "chain": count,
+                    "chainDigest": digest.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                })).collect::<Vec<_>>(),
+            })
+        ),
+    }
+    Ok(())
+}
+
+fn diagnose_projection(arguments: &[String]) -> Result<(), String> {
+    let [root] = arguments else {
+        return Err(HELP.into());
+    };
+    let root = Path::new(root);
+    if !root.is_absolute() {
+        return Err("the root must be an absolute path".into());
+    }
+    let fs = filesystem(root).map_err(|e| format!("filesystem: {e}"))?;
+    let dir = fs.open_root(root).map_err(|e| error("open root", e))?;
+    let control = RunToCompletion;
+    let mut l = AttemptLedger::open(
+        sage_db_store::migrate::MIGRATION_CHAIN_BYTES,
+        sage_db_store::migrate::MIGRATION_CHAIN_ENTRIES,
+        &control,
+    )
+    .map_err(|e| error("diagnosis ledger", e))?;
+
+    let diffs = sage_db_store::checkpoint::diagnose_projection_roundtrip(&fs, &dir, &Limits::V1, &mut l)
+        .map_err(|e| error("diagnose", e))?;
+    if diffs.is_empty() {
+        println!("{}", serde_json::json!({"differences": 0}));
+        return Ok(());
+    }
+    for diff in &diffs {
+        let chain_len = diff.from_chain.as_ref().map(|entry| entry.body.len());
+        let projection_len = diff.from_projection.as_ref().map(|entry| entry.body.len());
+        let chain_rev = diff.from_chain.as_ref().map(|entry| entry.revision);
+        let projection_rev = diff.from_projection.as_ref().map(|entry| entry.revision);
+        println!(
+            "{}",
+            serde_json::json!({
+                "kind": diff.kind,
+                "keyHex": diff.key.iter().map(|byte| format!("{byte:02x}")).collect::<String>(),
+                "chainBodyLen": chain_len,
+                "projectionBodyLen": projection_len,
+                "chainRevision": chain_rev,
+                "projectionRevision": projection_rev,
+            })
+        );
+    }
+    println!("{}", serde_json::json!({"differences": diffs.len()}));
+    Ok(())
+}
+
 fn run(arguments: &[String]) -> Result<(), String> {
     match arguments {
         [] => Err(HELP.into()),
@@ -526,6 +654,8 @@ fn run(arguments: &[String]) -> Result<(), String> {
             "backup" => backup(args),
             "restore" => restore_backup(args),
             "migrate-state-root" => migrate_state_root(args),
+            "diagnose-projection" => diagnose_projection(args),
+            "publish-checkpoint" => publish_checkpoint(args),
             _ => Err(HELP.into()),
         },
     }

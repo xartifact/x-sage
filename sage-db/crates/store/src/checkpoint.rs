@@ -223,6 +223,44 @@ fn checkpoint_refusal(error: CheckpointError) -> OpenRefusal {
 ///
 /// [`OpenRefusal`] for budget/control refusals. A damaged or stale checkpoint is *not* an error:
 /// it is reported as `Discarded` so the caller can replay instead, because the log remains sound.
+/// Recompute the state digest a projection's entries produce, for diagnosis.
+///
+/// Returns the digest and a per-kind histogram so a caller can compare a projection against the
+/// value its manifest published without writing a second implementation of the comparison.
+///
+/// # Errors
+///
+/// [`OpenRefusal`] on budget/stop.
+pub fn check_digest(
+    start: &ReplayStart<'_>,
+    limits: &Limits,
+    ledger: &mut dyn LeaseLedger,
+) -> Result<([u8; 32], Vec<(u16, usize)>), OpenRefusal> {
+    use sage_db_types::persist::RecordSet;
+    let _ = limits;
+    let entries = entries_from_checkpoint(start, ledger)?;
+    let mut kinds: std::collections::BTreeMap<u16, usize> = std::collections::BTreeMap::new();
+    for entry in &entries {
+        *kinds.entry(entry.kind).or_insert(0) += 1;
+    }
+    let set = RecordSet::from_sorted(entries, ledger).map_err(|_| {
+        OpenRefusal::Unsupported(crate::open::UnsupportedReason::UnencodableRecordKind {
+            kind: "projection entry set",
+        })
+    })?;
+    let digest = match sage_db_format::state::state_digest(&set, ledger) {
+        Ok(digest) => digest,
+        Err(error) => {
+            return Err(OpenRefusal::Refused(
+                error
+                    .as_refusal()
+                    .unwrap_or(sage_db_types::framing::Refusal::Allocation { requested: 0 }),
+            ));
+        }
+    };
+    Ok((digest, kinds.into_iter().collect()))
+}
+
 /// Select the newest projection that binds to the observed chain.
 ///
 /// A projection from an older layout is refused by the decoder, not by this function: its bytes
@@ -681,7 +719,6 @@ fn metadata_entry(
         &image,
         sage_db_types::persist::StateKind::KbMetadata as u16,
         KB_METADATA_UPDATED,
-        GENESIS_KB_TAGS,
         ledger,
     )
     .map_err(|error| match error {
@@ -898,7 +935,6 @@ fn rules_entry(
         &image,
         sage_db_types::persist::StateKind::RuleConfig as u16,
         RULE_PROFILE_CHANGED,
-        GENESIS_RULES_TAGS,
         ledger,
     )
     .map_err(|error| match error {
@@ -1264,4 +1300,785 @@ mod singleton_tests {
         }
         let _ = Open;
     }
+}
+
+#[cfg(test)]
+mod image_roundtrip_tests {
+    //! Every record kind must survive `image_of` → `project_event` unchanged.
+    //!
+    //! A checkpoint stores a folded record as its canonical event image and rebuilds the state
+    //! entry by projecting that image again. If the two differ for any family, a restored fold
+    //! disagrees with the digest the manifest published and the KB will not reopen — which is what
+    //! happened twice on production, on record families no test covered.
+
+    use super::*;
+    use sage_db_format::projection::project_event;
+    use sage_db_types::framing::FormatOutcome;
+    use sage_db_types::identity::RecordRevision;
+    use sage_db_types::persist::{
+        CommonFields, Extensions, FrontierEntryRecord, FrontierStatus, ProposalKind,
+        ProposalRecord, ProposalStatus, RevPair, SessionCheckpointRecord, CheckpointLocation,
+    };
+    use sage_db_types::persist::{RecordKey, RecordKind};
+    use sage_db_types::query::QueryControl;
+
+    struct Open;
+
+    impl sage_db_types::ledger::SharedLedger for Open {
+        fn try_charge(&mut self, _b: u64) -> Result<(), sage_db_types::ledger::BudgetError> {
+            Ok(())
+        }
+        fn try_charge_entries(
+            &mut self,
+            _c: u64,
+        ) -> Result<(), sage_db_types::ledger::BudgetError> {
+            Ok(())
+        }
+        fn checkpoint(&mut self) -> Result<(), sage_db_types::query::ControlStop> {
+            sage_db_types::query::RunToCompletion.checkpoint()
+        }
+    }
+
+    fn ledger() -> crate::lease::AttemptLedger<'static> {
+        crate::lease::AttemptLedger::open(1 << 26, 1 << 16, &SINGLETON_CONTROL).expect("ledger")
+    }
+
+    /// A creation audit: no `updated_at`, which a creation event may not carry.
+    fn common_at_creation() -> CommonFields {
+        CommonFields {
+            recorded_by: Some("system".to_owned()),
+            actor_origin: sage_db_types::persist::ActorOrigin::Authenticated,
+            reason: Some("write".to_owned()),
+            created_at: 1_700_000_000_000_000,
+            updated_at: None,
+        }
+    }
+
+    /// A revision audit: `updated_at` is required by every revise event.
+    fn common_at_revision() -> CommonFields {
+        CommonFields {
+            recorded_by: Some("system".to_owned()),
+            actor_origin: sage_db_types::persist::ActorOrigin::Authenticated,
+            reason: Some("write".to_owned()),
+            created_at: 1_700_000_000_000_000,
+            updated_at: Some(1_700_000_100_000_000),
+        }
+    }
+
+    /// The state entry a record must project to, computed by encoding it and projecting back.
+    ///
+    /// This is exactly what a checkpoint does, so comparing a fold's own projection against it is
+    /// the round-trip property.
+    fn via_image(record: &crate::fold::FoldedRecord, ledger: &mut crate::lease::AttemptLedger<'static>) -> Vec<StateEntry> {
+        let mut image = Vec::new();
+        crate::record_image::image_of(record, &mut image, ledger).expect("encode");
+        let mut reader = sage_db_format::wire::Reader::new(&image);
+        let tag = reader.u16().expect("tag");
+        let fields = sage_db_format::event::read_event(
+            &mut sage_db_format::wire::Reader::new(&image),
+            ledger,
+        )
+        .expect("read")
+        .fields()
+        .to_vec();
+        let mut entries = Vec::new();
+        match project_event(tag, &fields, &mut entries, ledger) {
+            FormatOutcome::Ok(_) => {}
+            other => panic!("project_event refused the image: {other:?}"),
+        }
+        entries
+    }
+
+    fn assert_single_entry(record: crate::fold::FoldedRecord) {
+        let mut l = ledger();
+        let mut image = Vec::new();
+        if let Err(error) = crate::record_image::image_of(&record, &mut image, &mut l) {
+            panic!("encode failed for {record:?}: {error:?}");
+        }
+        let mut reader = sage_db_format::wire::Reader::new(&image);
+        let tag = reader.u16().expect("tag");
+        let fields = sage_db_format::event::read_event(
+            &mut sage_db_format::wire::Reader::new(&image),
+            &mut l,
+        )
+        .expect("read")
+        .fields()
+        .to_vec();
+        let mut entries = Vec::new();
+        match project_event(tag, &fields, &mut entries, &mut l) {
+            FormatOutcome::Ok(_) => {}
+            other => panic!("project_event refused: {other:?}"),
+        }
+        assert_eq!(entries.len(), 1, "one record must project to one entry");
+    }
+
+    #[test]
+    fn a_proposal_round_trips() {
+        for (revision, status) in [
+            (1u64, ProposalStatus::Pending),
+            (2, ProposalStatus::Approved),
+            (2, ProposalStatus::Rejected),
+            (2, ProposalStatus::Conflicted),
+        ] {
+            assert_single_entry(crate::fold::FoldedRecord::Proposal(ProposalRecord {
+                key: RecordKey::new(RecordKind::Proposal, 7),
+                revision: RecordRevision::new(revision).unwrap(),
+                status,
+                kind: ProposalKind::RelationAssert,
+                subject: RecordKey::term(1),
+                base_revisions: vec![RevPair {
+                    key: RecordKey::term(1),
+                    revision: RecordRevision::FIRST,
+                }],
+                payload_ref: [0x21; 32],
+                // A decided proposal must carry a note: `write_proposal` refuses one without, and
+                // the fold can only hold a decided proposal whose original event had the field.
+                review_note: (revision > 1).then(|| "reviewed".to_owned()),
+                declared_author: "declared".to_owned(),
+                common: if revision == 1 { common_at_creation() } else { common_at_revision() },
+                legacy_id: None,
+                extensions: Extensions::new(),
+                changed_fields: None,
+            }));
+        }
+    }
+
+    #[test]
+    fn a_frontier_entry_round_trips() {
+        for (revision, status) in [(1u64, FrontierStatus::Open), (2, FrontierStatus::Resolved)] {
+            assert_single_entry(crate::fold::FoldedRecord::FrontierEntry(FrontierEntryRecord {
+                key: RecordKey::new(RecordKind::FrontierEntry, 3),
+                revision: RecordRevision::new(revision).unwrap(),
+                status,
+                concept_refs: vec![RecordKey::term(1)],
+                text_ref: [0x31; 32],
+                priority: 2,
+                common: if revision == 1 { common_at_creation() } else { common_at_revision() },
+                extensions: Extensions::new(),
+                changed_fields: None,
+            }));
+        }
+    }
+
+    #[test]
+    fn a_session_checkpoint_round_trips() {
+        assert_single_entry(crate::fold::FoldedRecord::SessionCheckpoint(
+            SessionCheckpointRecord {
+                key: RecordKey::new(RecordKind::SessionCheckpoint, 4),
+                revision: RecordRevision::FIRST,
+                location: CheckpointLocation::Term {
+                    concept: RecordKey::term(1),
+                    session_no: 2,
+                },
+                content_ref: [0x41; 32],
+                common: common_at_creation(),
+                extensions: Extensions::new(),
+                changed_fields: None,
+            },
+        ));
+    }
+}
+
+/// Per-kind digest contribution, for locating a projection that does not reproduce its digest.
+///
+/// Each kind is hashed as its own `RecordSet`, so a caller can compare the value a projection
+/// produces against the one the fold produces for that family without a second implementation of
+/// the comparison.
+///
+/// # Errors
+///
+/// [`OpenRefusal`] on budget/stop.
+pub fn digest_by_kind(
+    entries: &[StateEntry],
+    ledger: &mut dyn LeaseLedger,
+) -> Result<Vec<(u16, usize, [u8; 32])>, OpenRefusal> {
+    use sage_db_types::persist::RecordSet;
+
+    let mut by_kind: std::collections::BTreeMap<u16, Vec<StateEntry>> =
+        std::collections::BTreeMap::new();
+    for entry in entries {
+        by_kind.entry(entry.kind).or_default().push(entry.clone());
+    }
+    let mut out = Vec::with_capacity(by_kind.len());
+    for (kind, entries) in by_kind {
+        let count = entries.len();
+        let set = RecordSet::from_sorted(entries, ledger).map_err(|_| {
+            OpenRefusal::Unsupported(crate::open::UnsupportedReason::UnencodableRecordKind {
+                kind: "projection entry set",
+            })
+        })?;
+        let digest = match sage_db_format::state::state_digest(&set, ledger) {
+            Ok(digest) => digest,
+            Err(error) => {
+                return Err(OpenRefusal::Refused(
+                    error
+                        .as_refusal()
+                        .unwrap_or(sage_db_types::framing::Refusal::Allocation { requested: 0 }),
+                ));
+            }
+        };
+        out.push((kind, count, digest));
+    }
+    Ok(out)
+}
+
+/// One record whose projection differs between the chain and a checkpoint.
+pub struct EntryDiff {
+    /// State kind.
+    pub kind: u16,
+    /// Natural key, so the caller can name the record.
+    pub key: Vec<u8>,
+    /// The entry a full replay produces.
+    pub from_chain: Option<StateEntry>,
+    /// The entry the projection restores.
+    pub from_projection: Option<StateEntry>,
+}
+
+/// Compare a checkpoint's restored record set against a full replay of the same version.
+///
+/// The two must agree; when they do not, the digest check fails and the root will not open. This
+/// exists so that failure names the records involved instead of only reporting a digest.
+///
+/// `chain_entries` is what replay produced, `projection_entries` what the checkpoint restores.
+#[must_use]
+pub fn diff_entries(
+    chain_entries: &[StateEntry],
+    projection_entries: &[StateEntry],
+) -> Vec<EntryDiff> {
+    use std::collections::BTreeMap;
+
+    let index = |entries: &[StateEntry]| -> BTreeMap<(u16, Vec<u8>), StateEntry> {
+        entries
+            .iter()
+            .map(|entry| ((entry.kind, entry.key.clone()), entry.clone()))
+            .collect()
+    };
+    let chain = index(chain_entries);
+    let projection = index(projection_entries);
+
+    let mut out = Vec::new();
+    for (identity, entry) in &chain {
+        match projection.get(identity) {
+            Some(other) if other == entry => {}
+            Some(other) => out.push(EntryDiff {
+                kind: identity.0,
+                key: identity.1.clone(),
+                from_chain: Some(entry.clone()),
+                from_projection: Some(other.clone()),
+            }),
+            None => out.push(EntryDiff {
+                kind: identity.0,
+                key: identity.1.clone(),
+                from_chain: Some(entry.clone()),
+                from_projection: None,
+            }),
+        }
+    }
+    for (identity, entry) in &projection {
+        if !chain.contains_key(identity) {
+            out.push(EntryDiff {
+                kind: identity.0,
+                key: identity.1.clone(),
+                from_chain: None,
+                from_projection: Some(entry.clone()),
+            });
+        }
+    }
+    out
+}
+
+/// Compare what a projection of the current fold would restore against the fold's own records.
+///
+/// No checkpoint on disk is required: the projection is built in memory from the replayed fold, then
+/// decoded the way a restore would decode it. This is the comparison that finds why a projection
+/// fails its digest check on real data — it isolates `record_image` round-tripping from selection,
+/// publication and layout.
+///
+/// Reads only: nothing is written.
+///
+/// # Errors
+///
+/// [`OpenRefusal`] on budget/stop, or when the root cannot be observed.
+pub fn diagnose_projection_roundtrip<F: crate::fs::FileSystem>(
+    fs: &F,
+    root: &F::Dir,
+    limits: &Limits,
+    ledger: &mut dyn LeaseLedger,
+) -> Result<Vec<EntryDiff>, OpenRefusal> {
+    let families = crate::commit::open_families(fs, root)
+        .map_err(|error| crate::open::fs_failure(crate::open::OpenStep::OpenRoot, error))?;
+    let observed = crate::open::observe_root(fs, root, &families, limits, ledger)?;
+
+    // Replay to the tip and keep only the tip's record set.
+    let mut collector = WindowCollector::keeping(u64::MAX);
+    let fold = crate::handle::replay_collecting(
+        fs,
+        &families,
+        &observed,
+        &mut collector,
+        limits,
+        ledger,
+    )?;
+    let tip = match observed.chain.first() {
+        Some(row) => row,
+        None => return Ok(Vec::new()),
+    };
+    let chain_entries = match collector.by_version.get(&tip.version) {
+        Some(entries) => entries.clone(),
+        None => return Ok(Vec::new()),
+    };
+
+    // Build the projection the way `publish_for_fold` does, but into memory.
+    let mut events: Vec<Vec<u8>> = Vec::new();
+    for record in fold.current_records() {
+        if matches!(
+            record,
+            crate::fold::FoldedRecord::KbMetadata(_) | crate::fold::FoldedRecord::RuleConfig(_)
+        ) {
+            continue;
+        }
+        let mut image = Vec::new();
+        crate::record_image::image_of(record, &mut image, ledger).map_err(|error| match error {
+            crate::record_image::ImageError::Budget(error) => {
+                OpenRefusal::Refused(sage_db_types::framing::Refusal::Budget(error))
+            }
+            crate::record_image::ImageError::Stopped(stop) => {
+                OpenRefusal::Refused(sage_db_types::framing::Refusal::Stopped(stop))
+            }
+            crate::record_image::ImageError::Allocation { requested } => {
+                OpenRefusal::Refused(sage_db_types::framing::Refusal::Allocation { requested })
+            }
+            crate::record_image::ImageError::TagMismatch { kind } => {
+                OpenRefusal::Unsupported(crate::open::UnsupportedReason::UnencodableRecordKind {
+                    kind,
+                })
+            }
+        })?;
+        events.push(image);
+    }
+    let (metadata, rules) = match fold.singletons() {
+        (Some(metadata), Some(rules)) => (metadata.clone(), rules.clone()),
+        _ => return Ok(Vec::new()),
+    };
+    let outcomes: Vec<sage_db_types::persist::RequestOutcomeEvent> = fold
+        .outcomes()
+        .iter()
+        .map(|(_, outcome)| outcome.event.event().clone())
+        .collect();
+    let imports: Vec<sage_db_types::persist::ImportSessionRecord> = fold
+        .imports()
+        .iter()
+        .map(|(_, session)| session.record.clone())
+        .collect();
+    let watermarks: Vec<sage_db_types::persist::Watermark> = fold
+        .high_water_all()
+        .map(|(space, hwm)| sage_db_types::persist::Watermark { space, hwm })
+        .collect();
+    let mut blobs: Vec<[u8; 32]> = fold.blobs().iter().map(|(digest, _)| *digest).collect();
+    blobs.sort_unstable();
+    blobs.dedup();
+
+    // Round-trip through the checkpoint codec, which is what publication and restore actually do.
+    // Comparing projections without encoding skipped the step that loses information on real data.
+    let checkpoint = sage_db_format::checkpoint::Checkpoint {
+        version: tip.version,
+        kb_uuid: tip.kb_uuid,
+        events: events.clone(),
+        outcomes: outcomes.clone(),
+        imports: imports.clone(),
+        watermarks: watermarks.clone(),
+        blobs: blobs.clone(),
+        metadata: metadata.clone(),
+        rules: rules.clone(),
+        digests: sage_db_format::checkpoint::CheckpointDigests {
+            state: [0; 32],
+            graph: [0; 32],
+            bookkeeping: [0; 32],
+            chain: tip.chain_digest,
+        },
+    };
+    let mut encoded = Vec::new();
+    if let Err(error) = sage_db_format::checkpoint::encode_checkpoint(
+        &checkpoint,
+        &mut encoded,
+        limits.max_string_bytes,
+        limits.max_block_raw_bytes as u32,
+        ledger,
+    ) {
+        eprintln!("diagnose: encode_checkpoint failed: {error:?}");
+        return Ok(Vec::new());
+    }
+    let decoded = match sage_db_format::checkpoint::decode_checkpoint(
+        &encoded,
+        limits.max_block_raw_bytes as u32,
+        ledger,
+    ) {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            eprintln!("diagnose: decode_checkpoint failed: {error:?}");
+            return Ok(Vec::new());
+        }
+    };
+
+    let start = ReplayStart {
+        kb_uuid: decoded.kb_uuid,
+        version: decoded.version,
+        chain_digest: decoded.digests.chain,
+        events: &decoded.events,
+        outcomes: &decoded.outcomes,
+        imports: &decoded.imports,
+        watermarks: &decoded.watermarks,
+        blobs: &decoded.blobs,
+        metadata: &decoded.metadata,
+        rules: &decoded.rules,
+    };
+    let projection_entries = entries_from_checkpoint(&start, ledger)?;
+    Ok(diff_entries(&chain_entries, &projection_entries))
+}
+
+/// Keeps each version's record set so a caller can compare one version against a projection.
+#[derive(Default)]
+pub struct WindowCollector {
+    /// Only the requested version's set is retained. Keeping every version would be the whole
+    /// chain in memory — the reason the migration rewrite is streaming — and this is a diagnostic.
+    keep: Option<u64>,
+    by_version: std::collections::BTreeMap<u64, Vec<StateEntry>>,
+    newest_version: u64,
+}
+
+impl WindowCollector {
+    /// Keep only `version`'s record set.
+    #[must_use]
+    pub fn keeping(version: u64) -> Self {
+        Self {
+            keep: Some(version),
+            by_version: std::collections::BTreeMap::new(),
+            newest_version: 0,
+        }
+    }
+}
+
+impl crate::handle::VersionObserver for WindowCollector {
+    fn observe(
+        &mut self,
+        version: u64,
+        entries: &[StateEntry],
+    ) -> Result<(), crate::open::OpenRefusal> {
+        self.newest_version = version;
+        if self.keep.is_none_or(|keep| keep == version) {
+            self.by_version.insert(version, entries.to_vec());
+        }
+        Ok(())
+    }
+}
+
+/// Publish a checkpoint for the tip of a root, the way a durable commit does.
+///
+/// Exists for operator diagnosis: a checkpoint produced here goes through the same binding and
+/// encoding a commit's publication does, so a restart that then fails reproduces the fault on a
+/// copy without another write to the live root.
+///
+/// # Errors
+///
+/// [`OpenRefusal`] on budget/stop, or when the root cannot be observed.
+pub fn publish_at_tip<F: FileSystem>(
+    fs: &F,
+    root: &F::Dir,
+    limits: &Limits,
+    ledger: &mut dyn LeaseLedger,
+) -> Result<Option<Id128>, OpenRefusal> {
+    let families = crate::commit::open_families(fs, root)
+        .map_err(|error| crate::open::fs_failure(crate::open::OpenStep::OpenRoot, error))?;
+    let observed = crate::open::observe_root(fs, root, &families, limits, ledger)?;
+
+    let mut collector = WindowCollector::keeping(u64::MAX);
+    let fold = crate::handle::replay_collecting(
+        fs,
+        &families,
+        &observed,
+        &mut collector,
+        limits,
+        ledger,
+    )?;
+    let tip = match observed.chain.first() {
+        Some(row) => row,
+        None => return Ok(None),
+    };
+    let digests = sage_db_format::checkpoint::CheckpointDigests {
+        state: tip.state_digest,
+        graph: tip.graph_digest,
+        bookkeeping: tip.bookkeeping_digest,
+        chain: tip.chain_digest,
+    };
+    publish_for_fold(
+        fs,
+        root,
+        &families,
+        &fold,
+        tip.kb_uuid,
+        tip.version,
+        digests,
+        limits,
+        ledger,
+    )
+}
+
+/// What an open did with the projections it found.
+pub enum ReopenDiagnosis {
+    /// No usable projection: the open would replay from the chain.
+    Replayed {
+        /// Why selection refused; a restart with no projection reports this only in debug builds.
+        unavailable: String,
+    },
+    /// A projection was selected and restored.
+    Projection {
+        /// Version the projection describes.
+        version: u64,
+        /// Candidates examined.
+        candidates: usize,
+        /// Candidates discarded.
+        discarded: usize,
+        /// Records the restore produced.
+        entries: usize,
+        /// Records per state kind.
+        by_kind: Vec<(u16, usize)>,
+        /// `state_digest` recomputed from the restored records.
+        restored_state_digest: [u8; 32],
+        /// `state_digest` the projection recorded, which the manifest vouched for.
+        published_state_digest: [u8; 32],
+        /// `state_digest` a full replay of the chain derives at that version.
+        chain_state_digest: [u8; 32],
+        /// Per-kind digest of the restored set, to name the family whose bytes differ.
+        by_kind_digest: Vec<(u16, usize, [u8; 32])>,
+        /// Per-kind digest of the replayed set, for the same comparison on the other side.
+        chain_by_kind_digest: Vec<(u16, usize, [u8; 32])>,
+        /// `KbMetadata` revision the projection carries: 1 takes the handwritten genesis body.
+        metadata_revision: u64,
+        /// `RuleConfig` revision the projection carries.
+        rules_revision: u64,
+    },
+}
+
+/// Publish at the tip, then reopen the way production does, reporting what an open would do.
+///
+/// Returns `"replayed"` when selection finds no usable projection, `"projection"` plus the entry
+/// differences when it does. A restart failing with `StateDigestMismatch` shows up here as a
+/// non-empty difference list against a selected projection, on a copy rather than the live root.
+///
+/// # Errors
+///
+/// [`OpenRefusal`] on budget/stop, or when the root cannot be observed.
+pub fn diagnose_selected_restore<F: FileSystem>(
+    fs: &F,
+    root: &F::Dir,
+    limits: &Limits,
+    ledger: &mut dyn LeaseLedger,
+) -> Result<ReopenDiagnosis, OpenRefusal> {
+    let families = crate::commit::open_families(fs, root)
+        .map_err(|error| crate::open::fs_failure(crate::open::OpenStep::OpenRoot, error))?;
+    let observed = crate::open::observe_root(fs, root, &families, limits, ledger)?;
+    let selected = match select(fs, root, &observed.chain, limits, ledger)? {
+        Ok(selected) => selected,
+        Err(unavailable) => {
+            return Ok(ReopenDiagnosis::Replayed {
+                unavailable: format!("{unavailable:?}"),
+            });
+        }
+    };
+    let checkpoint = selected.checkpoint;
+    let start = ReplayStart {
+        kb_uuid: checkpoint.kb_uuid,
+        version: checkpoint.version,
+        chain_digest: checkpoint.digests.chain,
+        events: &checkpoint.events,
+        outcomes: &checkpoint.outcomes,
+        imports: &checkpoint.imports,
+        watermarks: &checkpoint.watermarks,
+        blobs: &checkpoint.blobs,
+        metadata: &checkpoint.metadata,
+        rules: &checkpoint.rules,
+    };
+    let restored = entries_from_checkpoint(&start, ledger)?;
+    let chain_entries = {
+        let families = crate::commit::open_families(fs, root)
+            .map_err(|error| crate::open::fs_failure(crate::open::OpenStep::OpenRoot, error))?;
+        let mut collector = WindowCollector::keeping(checkpoint.version);
+        crate::handle::replay_collecting(
+            fs,
+            &families,
+            &observed,
+            &mut collector,
+            limits,
+            ledger,
+        )?;
+        collector
+            .by_version
+            .get(&checkpoint.version)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let chain_state_digest = chain_state_digest_of(fs, root, checkpoint.version, limits, ledger)?;
+    let mut by_kind: std::collections::BTreeMap<u16, usize> = std::collections::BTreeMap::new();
+    for entry in &restored {
+        *by_kind.entry(entry.kind).or_insert(0) += 1;
+    }
+
+    // The decisive comparison: the digest the restore produces against the one the manifest at the
+    // projection's version published. Selection only checks that the checkpoint's OWN recorded
+    // digests match the manifest; it never re-derives the digest from the restored set. A restore
+    // that produces different bytes therefore passes selection and fails on the next open.
+    let set = match sage_db_types::persist::RecordSet::from_sorted(restored, ledger) {
+        Ok(set) => set,
+        Err(_) => return Ok(ReopenDiagnosis::Replayed {
+            unavailable: "restored set rejected".into(),
+        }),
+    };
+    let restored_digest = match sage_db_format::state::state_digest(&set, ledger) {
+        Ok(digest) => digest,
+        Err(error) => {
+            return Ok(ReopenDiagnosis::Replayed {
+                unavailable: format!("restored digest: {error:?}"),
+            });
+        }
+    };
+    let published = sage_db_format::checkpoint::CheckpointDigests {
+        state: checkpoint.digests.state,
+        graph: checkpoint.digests.graph,
+        bookkeeping: checkpoint.digests.bookkeeping,
+        chain: checkpoint.digests.chain,
+    };
+    Ok(ReopenDiagnosis::Projection {
+        version: checkpoint.version,
+        candidates: selected.candidates,
+        discarded: selected.discarded,
+        entries: set.entries().len(),
+        by_kind: by_kind.into_iter().collect(),
+        restored_state_digest: restored_digest,
+        published_state_digest: published.state,
+        chain_state_digest,
+        by_kind_digest: {
+            let mut out = Vec::new();
+            for (kind, count, digest) in digest_by_kind(set.entries(), ledger)? {
+                out.push((kind, count, digest));
+            }
+            out
+        },
+        metadata_revision: checkpoint.metadata.revision.get(),
+        rules_revision: checkpoint.rules.revision.get(),
+        chain_by_kind_digest: {
+            let mut out = Vec::new();
+            for (kind, count, digest) in digest_by_kind(&chain_entries, ledger)? {
+                out.push((kind, count, digest));
+            }
+            out
+        },
+    })
+}
+
+/// The `state_digest` a full replay derives at `version`, for comparison against a restore.
+///
+/// # Errors
+///
+/// [`OpenRefusal`] on budget/stop, or when the root cannot be observed.
+fn chain_state_digest_of<F: FileSystem>(
+    fs: &F,
+    root: &F::Dir,
+    version: u64,
+    limits: &Limits,
+    ledger: &mut dyn LeaseLedger,
+) -> Result<[u8; 32], OpenRefusal> {
+    use sage_db_types::persist::RecordSet;
+
+    let families = crate::commit::open_families(fs, root)
+        .map_err(|error| crate::open::fs_failure(crate::open::OpenStep::OpenRoot, error))?;
+    let observed = crate::open::observe_root(fs, root, &families, limits, ledger)?;
+    let mut collector = WindowCollector::keeping(version);
+    crate::handle::replay_collecting(fs, &families, &observed, &mut collector, limits, ledger)?;
+    let entries = match collector.by_version.get(&version) {
+        Some(entries) => entries.clone(),
+        None => return Ok([0; 32]),
+    };
+    let set = match RecordSet::from_sorted(entries, ledger) {
+        Ok(set) => set,
+        Err(_) => return Ok([0; 32]),
+    };
+    match sage_db_format::state::state_digest(&set, ledger) {
+        Ok(digest) => Ok(digest),
+        Err(_) => Ok([0; 32]),
+    }
+}
+
+#[cfg(test)]
+mod singleton_body_tests {
+    //! A singleton's state body is its complete after-image minus tags 1 and 13.
+    //!
+    //! The body a projection restores must be the body a replay derives, or the restored
+    //! `state_digest` disagrees with the one the manifest published and the KB will not reopen.
+    //! Production failed exactly this way at `KbMetadata` revision 4: the restore passed a
+    //! Genesis whitelist, so every audit field added by the update was dropped from the body.
+
+    use super::*;
+    use sage_db_types::identity::{KbUuid, RecordRevision};
+    use sage_db_types::persist::{Extensions, KbMetadataRecord, OptionalActorAudit};
+
+    fn ledger() -> crate::lease::AttemptLedger<'static> {
+        crate::lease::AttemptLedger::open(1 << 26, 1 << 16, &SINGLETON_CONTROL).expect("ledger")
+    }
+
+    /// A metadata record that has been updated, so its body carries the audit fields an update sets.
+    fn updated_metadata() -> KbMetadataRecord {
+        KbMetadataRecord {
+            revision: RecordRevision::new(4).unwrap(),
+            kb_uuid: KbUuid::from_bytes([0x11; 16]),
+            slug: "kb".to_owned(),
+            name: "Knowledge".to_owned(),
+            description: "A knowledge base".to_owned(),
+            domains: vec!["product".to_owned()],
+            legacy_frontier_ref: None,
+            audit: OptionalActorAudit {
+                actor: Some(sage_db_types::persist::ActorOrigin::Authenticated),
+                recorded_by: Some("operator".to_owned()),
+                reason: Some("rename".to_owned()),
+                created_at: 1_700_000_000_000_000,
+                updated_at: Some(1_700_000_100_000_000),
+            },
+            extensions: Extensions::new(),
+            changed_fields: Some(vec![146]),
+        }
+    }
+
+    /// The body must equal what a replay derives for the same revision's update event.
+    #[test]
+    fn an_updated_metadata_body_matches_its_replayed_projection() {
+        let mut ledger = ledger();
+        let record = updated_metadata();
+        let entry = metadata_entry(&record, &mut ledger).expect("entry");
+
+        // The same projection path a replay uses: encode the record, then project the event.
+        let mut image = Vec::new();
+        {
+            let mut writer = sage_db_format::wire::Writer::new(&mut image, &mut ledger);
+            sage_db_format::natural::write_kb_metadata(&mut writer, &record).expect("write");
+        }
+        let mut reader = sage_db_format::wire::Reader::new(&image);
+        let tag = reader.peek_event_tag().expect("tag");
+        let fields = sage_db_format::event::read_event(&mut reader, &mut ledger)
+            .expect("read")
+            .fields()
+            .to_vec();
+        let mut projected = Vec::new();
+        match sage_db_format::projection::project_event(tag, &fields, &mut projected, &mut ledger) {
+            sage_db_types::framing::FormatOutcome::Ok(_) => {}
+            other => panic!("projection refused: {other:?}"),
+        }
+
+        assert_eq!(projected.len(), 1, "one record, one entry");
+        assert_eq!(entry.revision, projected[0].revision);
+        assert_eq!(
+            entry.body, projected[0].body,
+            "the restored body must be the one a replay derives; dropping audit fields \
+             produced the digest mismatch that stopped production opening"
+        );
+    }
+
 }

@@ -228,7 +228,6 @@ pub fn singleton_body(
     image: &[u8],
     kind: u16,
     event_tag: u16,
-    allowed: &[u16],
     ledger: &mut dyn SharedLedger,
 ) -> Result<(u64, Vec<u8>), ProjectionError> {
     // The record's own revision is read from the bytes the writer produced, so this function
@@ -245,7 +244,10 @@ pub fn singleton_body(
     let event = crate::event::read_event(&mut reader, ledger)
         .map_err(|_| ProjectionError::MalformedFields { tag: event_tag })?;
     let revision = entry_revision(kind, event_tag, event.fields())?;
-    let body = canonical_body(event_tag, event.fields(), Some(allowed), ledger)?;
+    // `None` is "minus tags 1 and 13", which is the definition of a state body. Passing a
+    // whitelist here kept only the fields an update happened to leave and dropped the audit
+    // fields the body also carries — the restored digest then disagreed with the published one.
+    let body = canonical_body(event_tag, event.fields(), None, ledger)?;
     Ok((revision, body))
 }
 
