@@ -40,7 +40,12 @@ use crate::wire::{ReadError, Reader, WriteError, Writer};
 pub const CHECKPOINT_MAGIC: [u8; 4] = *b"SGCK";
 
 /// The only payload layout this build reads or writes.
-pub const CHECKPOINT_LAYOUT: u16 = 1;
+///
+/// Bumped to 2 when the two singletons moved from event images to records. A layout-1 payload
+/// decodes into valid-looking fields but restores the wrong state — the singletons are absent and
+/// nothing in the byte stream says so — so it is refused by version rather than migrated. The
+/// projections are disposable by definition: a refused one costs a replay, not data.
+pub const CHECKPOINT_LAYOUT: u16 = 2;
 
 /// Ceiling on the id-space high-water table (`IdSpace` has nine spaces).
 const MAX_ID_SPACES: u32 = 9;
