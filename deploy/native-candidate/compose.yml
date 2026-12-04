@@ -21,10 +21,12 @@ services:
       X_SAGE_DB_SOURCE_IDENTITY: '${X_SAGE_DB_SOURCE_IDENTITY:-}'
       X_SAGE_DB_EXPECTED_BUN_COMMIT: ${X_SAGE_DB_EXPECTED_BUN_COMMIT:?provide released Bun commit}
       X_SAGE_DB_EXPECTED_BUN_REF: ${X_SAGE_DB_EXPECTED_BUN_REF:?provide released Bun build ref}
-      X_SAGE_DB_PROJECTION_DIR: '${X_SAGE_DB_PROJECTION_DIR:-/run/x-sage-projection/default}'
-      X_SAGE_DB_READ_TOKEN_FILE: '${X_SAGE_DB_READ_TOKEN_FILE:-/run/x-sage-credentials/default/read.token}'
-      X_SAGE_DB_AUX_TOKEN_FILE: '${X_SAGE_DB_AUX_TOKEN_FILE:-/run/x-sage-credentials/default/aux.token}'
-      X_SAGE_DB_CONCEPT_TOKEN_FILE: '${X_SAGE_DB_CONCEPT_TOKEN_FILE:-/run/x-sage-credentials/default/concept.token}'
+      # Flat-shape defaults match the paths the current production credential
+      # mount exposes; a catalog entry names its own paths instead.
+      X_SAGE_DB_PROJECTION_DIR: '${X_SAGE_DB_PROJECTION_DIR:-/run/x-sage-projection}'
+      X_SAGE_DB_READ_TOKEN_FILE: '${X_SAGE_DB_READ_TOKEN_FILE:-/run/x-sage-credentials/read.token}'
+      X_SAGE_DB_AUX_TOKEN_FILE: '${X_SAGE_DB_AUX_TOKEN_FILE:-/run/x-sage-credentials/aux.token}'
+      X_SAGE_DB_CONCEPT_TOKEN_FILE: '${X_SAGE_DB_CONCEPT_TOKEN_FILE:-/run/x-sage-credentials/concept.token}'
       X_SAGE_DB_PROPOSE_TOKEN_FILE: '${X_SAGE_DB_PROPOSE_TOKEN_FILE:-}'
       X_SAGE_DB_REVIEW_TOKEN_FILE: '${X_SAGE_DB_REVIEW_TOKEN_FILE:-}'
       X_SAGE_WRITE_TOKEN_FILE: '/run/x-sage-credentials/public.token'

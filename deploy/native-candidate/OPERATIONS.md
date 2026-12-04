@@ -92,6 +92,38 @@ remains the default database's identity for the release assertion.
 `/api/knowledge-bases` lists every entry; `/api/meta?kb=<id>` reports that
 database's node and edge counts.
 
+### Effect on the Bun release gate
+
+`release-bun.sh` refuses to promote a commit whose `sage-db` Git tree differs
+from `SAGE_RUST_TREE`, because the gateway must be released against a qualified
+Rust build. A catalog deployment makes that gate partial: the catalog can name
+several binaries, but the release script only knows one `SAGE_RUST_TREE`.
+
+Two consequences, both deliberate:
+
+- Run every instance from a binary built from the tree named by
+  `SAGE_RUST_TREE`. A second instance from a different tree is a separate
+  qualification that the release gate cannot see, so record its source manifest
+  digest next to its `server.sha256` and keep it immutable.
+- The `sage-db` tree moved after the current production binary was built
+  (`edaf270`: startup refusal classes and a 2 GiB replay allowance). Any push
+  that includes it stops automatic gateway release until the new Rust artifact
+  is built and qualified, and `SAGE_RUST_TREE` is updated. That is the gate
+  working as intended, not an outage.
+
+Verify a catalog deployment end to end:
+
+```bash
+curl -fsS http://127.0.0.1:3001/api/health | jq '{ok, kbCount, knowledgeBases}'
+curl -fsS -H "authorization: Bearer $READ" http://127.0.0.1:3001/api/knowledge-bases
+curl -fsS "http://127.0.0.1:3001/api/meta?kb=moying"      # that KB's counts
+x-sage --server http://127.0.0.1:3001 --kb moying validate --graph
+x-sage --server http://127.0.0.1:3001 --kb default validate --graph
+```
+
+A 404 from the last three means the gateway does not serve that id; a 503 means
+one listed database is not ready. Neither is fixed by re-running the release.
+
 ## Release and rollback boundaries
 
 1. Prepare and seal the production legacy authority capture after ingress is
