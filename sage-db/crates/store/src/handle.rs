@@ -2896,6 +2896,7 @@ impl SelectedStart {
 fn select_checkpoint_start<F: FileSystem>(
     fs: &F,
     root: &F::Dir,
+    families: &crate::commit::Families<F>,
     observed: &crate::open::ObservedRoot,
     limits: &Limits,
     ledger: &mut dyn crate::lease::LeaseLedger,
@@ -2908,7 +2909,7 @@ fn select_checkpoint_start<F: FileSystem>(
     // accelerator almost never apply: a checkpoint is published at a version, and the very next
     // commit moves the tip past it. Replaying the tail from an older projection is exactly what
     // the policy's window bounds — `interval` versions of replay, not the whole chain.
-    match crate::checkpoint::select(fs, root, &observed.chain, limits, ledger)? {
+    match crate::checkpoint::select(fs, root, families, &observed.chain, limits, ledger)? {
         Ok(selected) => Ok(Some(SelectedStart {
             checkpoint: selected.checkpoint,
         })),
@@ -2942,7 +2943,7 @@ pub(crate) fn resolve_observed<F: FileSystem>(
     // A checkpoint lets the pass start at a later version instead of Genesis. Selection is
     // opportunistic and never authoritative: a stale, damaged or absent projection falls back to
     // the full replay below, because the log is what proves the state either way.
-    let start = select_checkpoint_start(&store.fs, &store.root, &observed, limits, ledger)?;
+    let start = select_checkpoint_start(&store.fs, &store.root, &store.families, &observed, limits, ledger)?;
     // Recorded before replay so the handle can report which version it began at; 1 is a full
     // replay, anything higher means the projection was used.
     store.replay_start = Some(match start.as_ref() {

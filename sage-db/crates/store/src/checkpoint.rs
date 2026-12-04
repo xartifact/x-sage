@@ -223,9 +223,72 @@ fn checkpoint_refusal(error: CheckpointError) -> OpenRefusal {
 ///
 /// [`OpenRefusal`] for budget/control refusals. A damaged or stale checkpoint is *not* an error:
 /// it is reported as `Discarded` so the caller can replay instead, because the log remains sound.
+/// Whether a projection's own bytes reproduce the digests it claims.
+///
+/// The digests are a claim about content. Checking the claim against the content it accompanies is
+/// what distinguishes a usable projection from one written by a different encoder: the stale
+/// checkpoint that survived selection on the first deployment carried the right digest fields and
+/// the wrong records, so it bound to the chain and then failed the replay's digest check with a
+/// root that would not open.
+fn self_check<F: FileSystem>(
+    fs: &F,
+    families: &Families<F>,
+    checkpoint: &Checkpoint,
+    limits: &Limits,
+    ledger: &mut dyn LeaseLedger,
+) -> Result<bool, OpenRefusal> {
+    let start = ReplayStart {
+        kb_uuid: checkpoint.kb_uuid,
+        version: checkpoint.version,
+        chain_digest: checkpoint.digests.chain,
+        events: &checkpoint.events,
+        outcomes: &checkpoint.outcomes,
+        imports: &checkpoint.imports,
+        watermarks: &checkpoint.watermarks,
+        blobs: &checkpoint.blobs,
+        metadata: &checkpoint.metadata,
+        rules: &checkpoint.rules,
+    };
+    // Restoring is itself the check: a projection this build cannot restore is unusable.
+    let _fold = match fold_from_checkpoint(fs, families, &start, limits, ledger) {
+        Ok(fold) => fold,
+        // A projection that cannot be restored is unusable, not an open failure.
+        Err(_) => return Ok(false),
+    };
+    let entries = match entries_from_checkpoint(&start, ledger) {
+        Ok(entries) => entries,
+        Err(OpenRefusal::Refused(_)) => return Ok(false),
+        Err(_) => return Ok(false),
+    };
+    let set = match sage_db_types::persist::RecordSet::from_sorted(entries, ledger) {
+        Ok(set) => set,
+        Err(_) => return Ok(false),
+    };
+    let sequential = match sage_db_format::state::state_digest(&set, ledger) {
+        Ok(digest) => digest,
+        Err(_) => return Ok(false),
+    };
+    // Only the sequential digest is checked: `fold_from_checkpoint` deliberately does not
+    // materialise a Merkle tree yet, so requiring one here would reject every valid projection.
+    // The tree is rebuilt by the commit path when it is next needed.
+    Ok(sequential == checkpoint.digests.state)
+}
+
+/// Select the newest projection that binds to the observed chain AND reproduces itself.
+///
+/// Binding alone is not enough — the digests are a claim, and a projection written by a different
+/// encoder can carry the right claim with the wrong records. `self_check` closes that gap, so a
+/// projection this build cannot restore is discarded rather than selected and then failing during
+/// replay.
+///
+/// # Errors
+///
+/// [`OpenRefusal`] for budget/control refusals. A damaged or stale projection is not an error: it
+/// is reported as `Discarded` so the caller replays instead, because the log remains sound.
 pub fn select<F: FileSystem>(
     fs: &F,
     root: &F::Dir,
+    families: &Families<F>,
     chain: &[crate::open::ChainRow],
     limits: &Limits,
     ledger: &mut dyn LeaseLedger,
@@ -362,6 +425,16 @@ pub fn select<F: FileSystem>(
             None => false,
         };
         if !binds {
+            discarded += 1;
+            continue;
+        }
+
+        // The digests are the projection's CLAIM; this checks the claim against its own contents.
+        // Without it a projection whose bytes were written by an older or different encoder binds
+        // to the chain while restoring a different state — which is exactly how a stale checkpoint
+        // survived selection and then failed the replay's digest check with an unopenable root.
+        let self_consistent = self_check(fs, families, &decoded, limits, ledger).unwrap_or(false);
+        if !self_consistent {
             discarded += 1;
             continue;
         }
@@ -714,8 +787,7 @@ pub fn singleton_entries_for_test(
 fn genesis_metadata_entry(
     record: &sage_db_types::persist::KbMetadataRecord,
 ) -> Result<StateEntry, OpenRefusal> {
-    use sage_db_format::event::{EVENT_FLAG_REQUIRED, Field, write_event};
-    use sage_db_format::wire::Writer;
+    use sage_db_format::event::Field;
 
     let revision = record.revision.get().to_le_bytes();
     let created_at = record.audit.created_at.to_le_bytes();
