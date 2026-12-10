@@ -45,7 +45,7 @@ export function createApp(options: AppOptions) {
   const ctx: KbContext = { ...kb(options.kbRoot), ...(options.registryPath ? { registryPath: options.registryPath } : {}) };
   const app = new Hono();
 
-  app.use("*", cors({ origin: options.corsOrigin ?? "*", exposeHeaders: ["ETag"] }));
+  app.use("*", cors({ origin: options.corsOrigin ?? "*", exposeHeaders: ["ETag", "X-Sage-Scope", "X-Sage-Scope-Mode"] }));
 
   // The viz payload is ~93 KB of JSON and every response is generated per
   // request, so compression is the difference between usable and not over a
@@ -124,6 +124,9 @@ export function createApp(options: AppOptions) {
       }
     }
 
+    for (const name of ["scope", "scopeMode", "scopeFields"]) {
+      if (url.searchParams.getAll(name).length > 1) return c.json({ error: `Duplicate query parameter: ${name}` }, 400);
+    }
     const query: Record<string, string | undefined> = {};
     url.searchParams.forEach((value, key) => {
       query[key] = value;

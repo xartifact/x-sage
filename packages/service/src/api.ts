@@ -1,4 +1,5 @@
 import { appendFrontierRow, parseFrontierMarkdown, type FrontierEntry } from "@x-sage/core/frontier";
+import { requestScope, matchesScope, type ScopeMode, type ScopeSelection } from "./scope.ts";
 import { emptyCheckpoint } from "./write.ts";
 import { ConceptIdSchema, type ConceptFrontmatter, type Graph, type ManifestRow } from '@x-sage/core/types';
 import { catalog, CatalogUnavailableError } from './catalog.ts';
@@ -36,12 +37,14 @@ import {
 import { proposalsDir, requireMarkdownSource, type KbContext } from "./kb.ts";
 import { ApiError, json, notModified, text, validator, MARKDOWN_TYPE, type ApiResponse } from "./http.ts";
 import {
+  conceptTreeFingerprint,
   ifNoneMatchSatisfies,
   publicationKey,
   readFixtureTopology,
   topologyEtag,
   vizTopologyFromGraph,
   type PublicationBasis,
+  type VizTopologyPayload,
 } from "./viz-topology.ts";
 import {
   activate,
@@ -123,6 +126,7 @@ interface NativeProposalView {
 
 /** Store reads available to the Bun service for its configured database. */
 export interface NativeProposalSubmitter {
+  termCreate?(meta: ConceptFrontmatter, body: string, reason: string): Promise<string>;
   edge(input: import("./write.ts").ProposeEdgeInput): Promise<string>;
   atom(input: import("./write.ts").ProposeAtomInput): Promise<string>;
   body(input: import("./write.ts").ProposeBodyInput): Promise<string>;
@@ -131,6 +135,11 @@ export interface NativeProposalSubmitter {
 export interface NativeTermReader {
   readonly kbSlug: string;
   submitProposal?: NativeProposalSubmitter;
+  listTermProposals?(): Promise<{file: string; conceptId: string; status: string}[]>;
+  readTermProposal?(id: string): Promise<Record<string, unknown>>;
+  reviewTermProposal?(id: string, input: {
+    decision: "approve" | "reject"; note: string; revision: string; payloadSha256: string;
+  }): Promise<void>;
   readonly kbName?: string;
   /**
    * The configured database's current publication, from the cheap private handshake.
@@ -140,6 +149,8 @@ export interface NativeTermReader {
    * publication (an older deployment), which is also answered from the graph rather
    * than by trusting a basis nobody stated.
    */
+  searchScope?(keyword: string, selection: ScopeSelection): Promise<{ basis: NativeViewBasis; results: ManifestRow[] }>;
+  readScopeViz?(selection: ScopeSelection, includeBodies?: boolean): Promise<{ basis: NativeViewBasis; payload: VizTopologyPayload }>;
   readViewBasis?(): Promise<NativeViewBasis | null>;
   publishArtifacts?(version: string, files: { graph?: string; manifest?: string }): Promise<void>;
   readonly frontier?: {
@@ -172,6 +183,7 @@ export interface NativeTermReader {
    * here would answer a different question under the same route.
    */
   readSemanticGraph?(): Promise<Graph>;
+  readScopeGraph?(selection: ScopeSelection, semantic: boolean): Promise<Graph>;
   /**
    * Edges touching one concept, as the database reports them.
    *
@@ -192,8 +204,9 @@ export interface NativeTermReader {
   readCanonicalActivation?(slug: string, options: ActivateOptions): Promise<Activation | null>;
   readProposalFiles?(): Promise<NativeProposalView>;
   readonly proposalMerge?: ProposalMergePort;
+  readScopedTermText?(slug: string, scope: string): Promise<string | null>;
   readTermText(slug: string): Promise<string | null>;
-  readTermDocument(slug: string): Promise<{ body: string; frontmatter: ConceptFrontmatter } | null>;
+  readTermDocument(slug: string, scope?: string): Promise<{ body: string; frontmatter: ConceptFrontmatter } | null>;
 }
 
 /**
@@ -207,6 +220,7 @@ export interface NativeCatalogEntry {
   readonly name: string;
   /** Served when the request carries no `kb` selection. */
   readonly isDefault: boolean;
+  readonly defaultScopeMode?: ScopeMode | undefined;
   readonly reader: NativeTermReader;
 }
 
@@ -333,6 +347,9 @@ function requireConceptUpload(request: ApiRequest): {
 } {
   const body = requireBody(request);
   const parsed = ConceptFrontmatterSchema.safeParse(body.frontmatter);
+  if (!parsed.success && parsed.error.issues.some(issue => issue.message === "Conflicting tags and domain")) {
+    throw new ApiError(400, "Conflicting tags and domain");
+  }
   if (!parsed.success || !ConceptIdSchema.safeParse(parsed.data.id).success) {
     throw new ApiError(400, "Invalid concept metadata or id");
   }
@@ -400,22 +417,48 @@ function topologyView(query: ApiRequest["query"]): boolean {
  * payload of the same publication must not share one: a client that revalidated one
  * would otherwise be handed the other on a `304`.
  */
-function topologyRepresentation(format: Format): string {
-  return format === "text" ? "stats" : "json";
+function topologyRepresentation(format: Format, selection?: ScopeSelection, tags = false): string {
+  const representation = format === "text" ? "stats" : tags ? "json-tags" : "json";
+  return selection ? JSON.stringify([representation, selection.scope, selection.scopeMode]) : representation;
 }
 
-/**
- * Native topology: one cheap authenticated basis read decides `304` before any read
- * that would rebuild the graph or load a term body.
- */
+function proveScope(response: ApiResponse, selection?: ScopeSelection): ApiResponse {
+  if (!selection || response.status >= 400) return response;
+  return { ...response, headers: { ...response.headers, "x-sage-scope": selection.scope, "x-sage-scope-mode": selection.scopeMode } };
+}
+
+function termFields<T extends { domain: string[]; scope?: string | undefined }>(term: T, include: boolean) {
+  if (include) return { ...term, tags: term.domain };
+  const { scope: _scope, ...legacy } = term;
+  return legacy;
+}
+
+function graphFields(graph: Graph, include: boolean) {
+  return { ...graph, nodes: graph.nodes.map(node => termFields(node, include)) };
+}
+
+function scopeGraphResponse(graph: Graph, selection: ScopeSelection) {
+  const nodes = graph.nodes.map(node => ({ ...node, tags: node.domain }));
+  return json(200, { nodes, edges: graph.edges, ...selection, meta: { conceptCount: nodes.length, edgeCount: graph.edges.length } });
+}
+
+function searchResponse(keyword: string, results: ManifestRow[], format: Format, tags: boolean, selection?: ScopeSelection, publication?: string) {
+  if (format === "manifest") return text(200, `${formatManifest(results)}\n`, MARKDOWN_TYPE);
+  if (format === "text") return text(200, renderSearchResults(keyword, results));
+  const rows = tags || selection ? results.map(row => ({ ...row, tags: row.domain })) : results.map(({ scope: _scope, ...row }) => row);
+  return json(200, { keyword, results: rows, ...selection, publication });
+}
+
 async function nativeTopology(
   kbId: string,
   format: Format,
   reader: NativeTermReader,
   ifNoneMatch: string | undefined,
+  selection?: ScopeSelection,
+  tags = false,
 ): Promise<ApiResponse> {
-  const representation = topologyRepresentation(format);
-  if (ifNoneMatch !== undefined && reader.readViewBasis) {
+  const representation = topologyRepresentation(format, selection, tags || !!selection);
+  if (!selection && ifNoneMatch !== undefined && reader.readViewBasis) {
     // The handshake is authenticated with this database's own read credential and
     // names the publication it was read on, so a stale copy cannot be proved current.
     const basis = await reader.readViewBasis();
@@ -424,10 +467,18 @@ async function nativeTopology(
       if (ifNoneMatchSatisfies(ifNoneMatch, etag)) return notModified(etag);
     }
   }
+  if (selection) {
+    if (!reader.readScopeViz) throw new ApiError(503, "Scoped topology unavailable");
+    const { basis, payload } = await reader.readScopeViz(selection);
+    const etag = topologyEtag(kbId, representation, publicationKey(basis));
+    if (ifNoneMatchSatisfies(ifNoneMatch, etag)) return notModified(etag);
+    return format === "text" ? text(200, renderVizStats(payload), undefined, validator(etag))
+      : json(200, { ...payload, ...selection, publication: topologyEtag(publicationKey(basis)) }, validator(etag));
+  }
   if (!reader.readGraphSnapshot) throw new ApiError(503, "Operation is not connected to x-sage-db");
   // Metadata only: `includeBodies` stays false, so this mode loads no term body at all.
   const { graph, manifest, basis } = await reader.readGraphSnapshot();
-  const payload = vizTopologyFromGraph(graph, manifest);
+  const payload = vizTopologyFromGraph(graph, manifest, tags);
   // The tag names the snapshot's own basis, so a publication landing between the
   // handshake above and this read answers with the newer payload and the newer tag.
   const headers = basis === undefined
@@ -441,11 +492,20 @@ async function fixtureTopology(
   ctx: KbContext,
   format: Format,
   ifNoneMatch: string | undefined,
+  selection?: ScopeSelection,
+  tags = false,
 ): Promise<ApiResponse> {
-  const representation = topologyRepresentation(format);
-  const topology = await readFixtureTopology(ctx, representation, ifNoneMatch);
+  const representation = topologyRepresentation(format, selection, tags || !!selection);
+  const topology = await readFixtureTopology(ctx, representation, ifNoneMatch, tags || !!selection);
   if (topology.notModified) return notModified(topology.etag);
   const headers = validator(topology.etag);
+  if (selection) {
+    const nodes = topology.payload.nodes.filter(node => matchesScope(node.scope, selection));
+    const ids = new Set(nodes.map(node => node.id));
+    const assertions = topology.payload.edges.filter(edge => !edge.mirrored && ids.has(edge.from) && ids.has(edge.target));
+    const payload = { nodes, ...vizFacts(nodes, assertions), ...selection, publication: topology.publication };
+    return format === "text" ? text(200, renderVizStats(payload), undefined, headers) : json(200, payload, headers);
+  }
   return format === "text"
     ? text(200, renderVizStats(topology.payload), undefined, headers)
     : json(200, topology.payload, headers);
@@ -467,6 +527,7 @@ export async function handleRequest(
   const format = parseFormat(query, accept);
 
   try {
+    if (query.scopeFields !== undefined && !["true", "false"].includes(query.scopeFields)) throw new ApiError(400, "Invalid scopeFields");
     if (nativeTermSource) {
       // One selection resolves every native route below: the request either
       // names a served KB or gets the configured default, so no handler has to
@@ -474,6 +535,55 @@ export async function handleRequest(
       const knowledges = nativeKnowledgeBases(nativeTermSource);
       const selected = selectNativeKnowledgeBase(knowledges, query.kb);
       const nativeTermReader = selected.reader;
+      const selection = requestScope(query, path, method, selected.defaultScopeMode);
+      if (selection && (path === "/search" || path === "/viz" || path === "/graph")) {
+        try {
+          if (path === "/graph") {
+            if (!nativeTermReader.readScopeGraph) throw new ApiError(503, "Scoped graph unavailable");
+            return proveScope(scopeGraphResponse(await nativeTermReader.readScopeGraph(selection, boolParam(query, "semantic")), selection), selection);
+          }
+          if (path === "/viz" && topologyView(query)) {
+            return proveScope(await nativeTopology(selected.id, format, nativeTermReader, request.headers?.["if-none-match"], selection), selection);
+          }
+          if (path === "/viz") {
+            if (!nativeTermReader.readScopeViz) throw new ApiError(503, "Scoped graph unavailable");
+            const { payload, basis } = await nativeTermReader.readScopeViz(selection, format !== "text");
+            return proveScope(format === "text" ? text(200, renderVizStats(payload)) : json(200, { ...payload, ...selection, publication: topologyEtag(publicationKey(basis)) }), selection);
+          }
+          if (!query.q) throw new ApiError(400, "Missing query parameter: q");
+          if (!nativeTermReader.searchScope) throw new ApiError(503, "Scoped search unavailable");
+          const { results, basis } = await nativeTermReader.searchScope(query.q, selection);
+          return proveScope(searchResponse(query.q, results, format, true, selection, topologyEtag(publicationKey(basis))), selection);
+        } catch (error) {
+          if (error instanceof ApiError) throw error;
+          throw new ApiError(503, "Database unavailable");
+        }
+      }
+      const termProposal = /^\/proposals\/(prp_[1-9]\d{0,38})(\/review)?$/.exec(path);
+      if (termProposal && ((method === "GET" && !termProposal[2]) || (method === "POST" && termProposal[2]))) {
+        const id = termProposal[1]!;
+        try {
+          if (method === "GET") {
+            if (!nativeTermReader.readTermProposal) throw new ApiError(503, "Proposal preview unavailable");
+            const detail = await nativeTermReader.readTermProposal(id);
+            return format === "text" ? text(200, JSON.stringify(detail, null, 2) + "\n") : json(200, detail);
+          }
+          if (!nativeTermReader.reviewTermProposal) throw new ApiError(503, "Proposal review unavailable");
+          const body = requireBody(request);
+          const { decision, revision, payloadSha256, note } = body;
+          if ((decision !== "approve" && decision !== "reject") || typeof note !== "string" || !note.trim() ||
+              typeof revision !== "string" || !/^[1-9]\d{0,19}$/.test(revision) ||
+              typeof payloadSha256 !== "string" || !/^[a-f0-9]{64}$/.test(payloadSha256)) {
+            throw new ApiError(400, "Review requires decision, note, revision and payloadSha256 from the preview");
+          }
+          await nativeTermReader.reviewTermProposal(id, { decision, revision, payloadSha256, note });
+          const status = decision === "approve" ? "approved" : "rejected";
+          return format === "text" ? text(200, `${id} ${status}\n`) : json(200, { id, status });
+        } catch (error) {
+          if (error instanceof ApiError) throw error;
+          throw new ApiError(503, "Database unavailable");
+        }
+      }
       if (method === "POST" && path === "/proposals/merge" && nativeTermReader.proposalMerge) {
         const body = request.body === undefined ? {} : requireBody(request);
         const target = optionalField(body, "file") ?? "all";
@@ -587,15 +697,22 @@ export async function handleRequest(
           if (nativeTermReader.readSemanticGraph === undefined) {
             throw new ApiError(503, "Operation is not connected to x-sage-db");
           }
-          return json(200, await nativeTermReader.readSemanticGraph());
+          return json(200, graphFields(await nativeTermReader.readSemanticGraph(), query.scopeFields === "true"));
         }
         if (proposalRead && nativeTermReader.readProposalFiles) {
           const view = await nativeTermReader.readProposalFiles();
           if (proposalFile !== null) return await proposalDetail(ctx, proposalFile, format, view);
+          if (query.scopeFields === "true") {
+            if (!nativeTermReader.listTermProposals) throw new ApiError(503, "Term proposal queue unavailable");
+            const terms = await nativeTermReader.listTermProposals();
+            return format === "text"
+              ? text(200, renderProposals(view.lists) + terms.map(t => `${t.status} term-create ${t.conceptId} [${t.file}]\n`).join(""))
+              : json(200, { ...view.lists, terms });
+          }
           return format === "text" ? text(200, renderProposals(view.lists)) : json(200, view.lists);
         }
         if (activationSlug !== null && nativeTermReader.readCanonicalActivation) {
-          return await conceptActivation(ctx, activationSlug, query, format, nativeTermReader);
+          return proveScope(await conceptActivation(ctx, activationSlug, query, format, nativeTermReader), selection);
         }
         if (frontier) {
           return await frontierRoute(
@@ -620,7 +737,7 @@ export async function handleRequest(
           );
         }
         if (path === "/viz" && method === "GET" && topologyView(query)) {
-          return await nativeTopology(selected.id, format, nativeTermReader, request.headers?.["if-none-match"]);
+          return await nativeTopology(selected.id, format, nativeTermReader, request.headers?.["if-none-match"], undefined, query.scopeFields === "true");
         }
         if (edgeSlug !== null) {
           return await conceptEdges(ctx, edgeSlug, query, format, nativeTermReader);
@@ -655,46 +772,47 @@ export async function handleRequest(
           if (path === "/viz") {
             if (format === "text") return text(200, renderVizStats(vizFacts(graph.nodes, graph.edges)));
             if (bodies === undefined) throw new Error("Missing database bodies");
-            return json(200, vizFromGraph(graph, manifest, bodies));
+            return json(200, vizFromGraph(graph, manifest, bodies, query.scopeFields === "true"));
           }
-          if (path === "/graph") return json(200, graph);
+          if (path === "/graph") return json(200, graphFields(graph, query.scopeFields === "true"));
           if (path === "/manifest") {
             const markdown = formatManifest(manifest);
             return format === "json" ? json(200, { markdown }) : text(200, `${markdown}\n`, MARKDOWN_TYPE);
           }
           if (keyword === undefined) throw new ApiError(400, "Missing query parameter: q");
           const results = searchManifest(manifest, keyword);
-          if (format === "manifest") return text(200, `${formatManifest(results)}\n`, MARKDOWN_TYPE);
-          if (format === "text") return text(200, renderSearchResults(keyword, results));
-          return json(200, { keyword, results });
+          return searchResponse(keyword, results, format, query.scopeFields === "true");
         }
         if (slug === null) throw new ApiError(503, "Operation is not connected to x-sage-db");
         if (format === "markdown" || format === "text") {
-          const body = await nativeTermReader.readTermText(slug);
+          if (selection && !nativeTermReader.readScopedTermText) throw new ApiError(503, "Scoped term reads unavailable");
+          const body = selection ? await nativeTermReader.readScopedTermText!(slug, selection.scope) : await nativeTermReader.readTermText(slug);
           if (body === null) throw new ApiError(404, `Concept not found: ${slug}`);
-          return text(200, body, MARKDOWN_TYPE);
+          return proveScope(text(200, body, MARKDOWN_TYPE), selection);
         }
-        const record = await nativeTermReader.readTermDocument(slug);
+        const record = await nativeTermReader.readTermDocument(slug, selection?.scope);
         if (record === null) throw new ApiError(404, `Concept not found: ${slug}`);
-        return json(200, {
+        if (selection && record.frontmatter.scope !== selection.scope) throw new ApiError(503, "Database did not verify the requested scope");
+        return proveScope(json(200, {
           conceptId: record.frontmatter.id,
           body: record.body,
           revision: conceptRevision(record.frontmatter, record.body),
-          frontmatter: record.frontmatter,
+          frontmatter: termFields(record.frontmatter, query.scopeFields === "true" || !!selection),
           atom: record.frontmatter.atom,
-        });
+        }), selection);
       } catch (error) {
         if (error instanceof ApiError || error instanceof ProposalTargetNotFoundError) throw error;
         throw new ApiError(503, "Database unavailable");
       }
     }
-    const entries = path === '/knowledge-bases' || query.kb !== undefined ? await catalog(ctx) : [];
+    const entries = path === '/knowledge-bases' || query.kb !== undefined || (query.scope !== undefined && ctx.registryPath) ? await catalog(ctx) : [];
     if (path === '/knowledge-bases' && method === 'GET') return json(200, { knowledgeBases: entries.map(({id,name,root}) => ({id,name,isDefault:root === ctx.root})) });
-    const selected = query.kb === undefined ? undefined : entries.find(entry => entry.id === query.kb);
+    const selected = query.kb === undefined ? entries.find(entry => entry.root === ctx.root) : entries.find(entry => entry.id === query.kb);
     if (query.kb !== undefined && !selected) throw new ApiError(404, 'Unknown knowledge base');
-    const scoped = selected ? { root: selected.root } : ctx;
+    const scoped = selected ? { root: selected.root, defaultScopeMode: selected.defaultScopeMode } : ctx;
     await requireMarkdownSource(scoped);
-    return await route(scoped, method, path, query, request, format);
+    const selection = requestScope(query, path, method, scoped.defaultScopeMode);
+    return proveScope(await route(scoped, method, path, query, request, format, selection), selection);
   } catch (err) {
     // Status is chosen from the error type first. The old fallback matched on
     // the word "not found" in the message, which meant a conflict or a bad
@@ -744,6 +862,7 @@ async function route(
   query: ApiRequest["query"],
   request: ApiRequest,
   format: Format,
+  selection?: ScopeSelection,
 ): Promise<ApiResponse> {
   if (path === '/concepts' && method === 'POST') {
     const { meta, molecule } = requireConceptUpload(request);
@@ -797,15 +916,25 @@ async function route(
 
   // ---- visualiser payload ----
   if (path === "/viz" && method === "GET") {
-    if (topologyView(query)) return await fixtureTopology(ctx, format, request.headers?.["if-none-match"]);
-    const payload = await buildVizPayload(ctx);
-    return format === "text" ? text(200, renderVizStats(payload)) : json(200, payload);
+    if (topologyView(query)) return await fixtureTopology(ctx, format, request.headers?.["if-none-match"], selection, query.scopeFields === "true");
+    let payload = await buildVizPayload(ctx, query.scopeFields === "true" || !!selection);
+    if (selection) {
+      const nodes = payload.nodes.filter(node => matchesScope(node.scope, selection));
+      const ids = new Set(nodes.map(node => node.id));
+      payload = { nodes, ...vizFacts(nodes, payload.edges.filter(edge => !edge.mirrored && ids.has(edge.from) && ids.has(edge.target))) };
+    }
+    return format === "text" ? text(200, renderVizStats(payload)) : json(200, { ...payload, ...selection });
   }
 
   // ---- graph ----
   if (path === "/graph" && method === "GET") {
     const graph = await buildGraph(ctx);
-    return json(200, boolParam(query, "semantic") ? semanticGraph(graph) : graph);
+    const result = boolParam(query, "semantic") ? semanticGraph(graph) : graph;
+    if (!selection) return json(200, graphFields(result, query.scopeFields === "true"));
+    const nodes = result.nodes.filter(node => matchesScope(node.scope, selection));
+    const ids = new Set(nodes.map(node => node.id));
+    const internal = (edge: Graph["edges"][number]) => ids.has(edge.from) && ids.has(edge.target);
+    return scopeGraphResponse({ nodes, edges: result.edges.filter(internal) }, selection);
   }
 
   // Rebuilding graph.json from the concept files is idempotent, so it is a PUT
@@ -823,10 +952,10 @@ async function route(
     if (keyword === undefined || keyword === "") {
       throw new ApiError(400, "Missing query parameter: q");
     }
-    const results = await search(ctx, keyword);
-    if (format === "manifest") return text(200, `${formatManifest(results)}\n`, MARKDOWN_TYPE);
-    if (format === "text") return text(200, renderSearchResults(keyword, results));
-    return json(200, { keyword, results });
+    const before = selection ? await conceptTreeFingerprint(ctx) : undefined;
+    const rows = await search(ctx, keyword, selection);
+    if (selection && before !== await conceptTreeFingerprint(ctx)) throw new ApiError(503, "Knowledge base changed during search");
+    return searchResponse(keyword, rows, format, query.scopeFields === "true", selection, before);
   }
 
   // ---- path ----
@@ -862,13 +991,14 @@ async function route(
     const conceptId = decodeURIComponent(bodyMatch[1]!);
     if (method === "GET") {
       const result = await readBody(ctx, conceptId);
+      if (selection && result.frontmatter.scope !== selection.scope) throw new ApiError(404, "SCOPE_MISMATCH");
       // `--format markdown` is the body alone: a reviewer diffing a candidate
       // against the live file wants prose, not a frontmatter block they were
       // told not to touch.
       if (format === "markdown" || format === "text") {
         return text(200, result.body, MARKDOWN_TYPE);
       }
-      return json(200, result);
+      return json(200, { ...result, frontmatter: termFields(result.frontmatter, query.scopeFields === "true" || !!selection) });
     }
     throw new ApiError(405, "Method Not Allowed: use GET /concepts/:id/body");
   }
@@ -1040,6 +1170,7 @@ async function conceptActivation(
   }
 
   const options: ActivateOptions = {
+    ...(query.scope === undefined ? {} : { scope: query.scope }),
     ...(strategy === undefined ? {} : { strategy }),
     ...(depth === undefined ? {} : { depth }),
   };
@@ -1055,6 +1186,7 @@ async function conceptActivation(
     result = canonical;
   }
 
+  if (query.scope !== undefined && result.node.scope !== query.scope) throw new ApiError(404, "SCOPE_MISMATCH");
   if (format === "markdown") {
     // `raw` is the concept file, already newline-terminated. The old CLI printed
     // it with console.log, which added one more; consumers' diffing depends on it.
@@ -1064,7 +1196,9 @@ async function conceptActivation(
 
   // `markdown` duplicates `raw`; JSON consumers use one name.
   const { raw, ...rest } = result;
-  return json(200, { ...rest, markdown: raw });
+  const include = query.scopeFields === "true" || query.scope !== undefined;
+  const neighbors = rest.neighbors.map(item => ({ ...item, node: termFields(item.node, include) }));
+  return json(200, { ...rest, node: termFields(rest.node, include), neighbors, markdown: raw });
 }
 
 /**
@@ -1135,10 +1269,18 @@ async function submitProposalRoute(
 ): Promise<ApiResponse> {
   const body = requireBody(request);
   const kind = optionalField(body, "kind") ?? "edge";
+  if (kind === "term-create") {
+    if (!native?.termCreate) throw new ApiError(503, "Reviewed concept creation is unavailable");
+    const { meta, molecule } = requireConceptUpload(request);
+    const reason = requireField(body, "reason");
+    if (!reason.trim() || meta.edges.length) throw new ApiError(400, "Term creation proposals require a reason and no initial edges");
+    const id = await native.termCreate(meta, molecule, reason);
+    return format === "text" ? text(201, `${id}\n`) : json(201, { id });
+  }
   if (kind === "edge") return proposeEdge(ctx, body, format, native);
   if (kind === "atom") return proposeAtom(ctx, body, format, native);
   if (kind === "body") return proposeBodyEdit(ctx, body, format, native);
-  throw new ApiError(400, `Unknown proposal kind: ${kind}. Must be edge, atom or body`);
+  throw new ApiError(400, `Unknown proposal kind: ${kind}. Must be edge, atom, body or term-create`);
 }
 
 async function proposeEdge(

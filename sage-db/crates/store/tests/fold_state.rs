@@ -27,7 +27,7 @@ use sage_db_types::persist::{
 fn admit_record_payload<L: SharedLedger>(ledger: &mut L, record: &FoldedRecord) {
     let bytes = match record {
         FoldedRecord::Term(r) => {
-            (r.slug.len() + r.atom.len()) as u64
+            (r.slug.len() + r.atom.len() + r.scope.as_ref().map_or(0, String::capacity)) as u64
                 + (r.domains.capacity() * core::mem::size_of::<String>()) as u64
                 + core::mem::size_of_val(r.extensions.entries()) as u64
         }
@@ -187,6 +187,7 @@ fn common(at: i64) -> CommonFields {
 
 fn term(id: u32, revision: u64, retired: bool) -> FoldedRecord {
     FoldedRecord::Term(TermRecord {
+        scope: None,
         key: RecordKey::term(id),
         revision: RecordRevision::new(revision).expect("revision >= 1"),
         retired,
@@ -286,6 +287,41 @@ fn every_revision_is_retained_and_only_the_last_is_current() {
     let current = fold.current_record(&identity).expect("current");
     assert!(!current.is_active_for_graph(), "retired term is not active");
     assert_eq!(fold.head_version(), Some(1));
+}
+
+#[test]
+fn an_assigned_term_scope_survives_revisions_and_cannot_move_or_disappear() {
+    for invalid in [None, Some("science.math")] {
+        let mut fold = StateFold::new();
+        for (rev, path) in [
+            (1, None),
+            (2, Some("science")),
+            (3, Some("science")),
+            (4, invalid),
+        ] {
+            let mut record = term(1, rev, false);
+            let FoldedRecord::Term(term) = &mut record else {
+                unreachable!()
+            };
+            term.scope = path.map(str::to_owned);
+            let mut ledger = Open::new();
+            admit_record_payload(&mut ledger, &record);
+            let result = fold.apply_owning(
+                version(rev),
+                kb(),
+                vec![FoldEvent::Record(record)],
+                &mut ledger,
+            );
+            if rev == 4 {
+                assert!(matches!(
+                    result,
+                    FoldOutcome::Defect(FoldDefect::TermScopeChanged)
+                ));
+            } else {
+                result.into_result().expect("valid assignment or retention");
+            }
+        }
+    }
 }
 
 #[test]

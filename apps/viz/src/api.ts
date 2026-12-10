@@ -1,4 +1,4 @@
-import type { GraphData } from "./types";
+import { wholeKb, type GraphData, type ScopeSelection } from "./types";
 
 const base = import.meta.env?.VITE_API_BASE ?? "";
 
@@ -65,9 +65,14 @@ export async function api(
   return readJson(await request(kb, path, method, body, token, signal));
 }
 
-export async function fetchConceptBody(kb: string, slug: string, token: string, signal: AbortSignal): Promise<string> {
-  const value = await api(kb, `/concepts/${encodeURIComponent(slug)}/body`, "GET", undefined, token, signal);
+export async function fetchConceptBody(kb: string, slug: string, token: string, signal: AbortSignal, scope?: string): Promise<string> {
+  const query = new URLSearchParams({ scopeFields: "true" });
+  if (scope) query.set("scope", scope);
+  const res = await request(kb, `/concepts/${encodeURIComponent(slug)}/body?${query}`, "GET", undefined, token, signal);
+  const value = await readJson(res);
+  if (scope) verifyScopeHeaders(res, { path: scope, mode: "exact" });
   if (value?.conceptId !== slug || typeof value.body !== "string") throw new Error("概念正文响应无效");
+  if (scope && value.frontmatter?.scope !== scope) throw new ScopeProofError("概念正文未确认请求的范围");
   return value.body;
 }
 
@@ -76,18 +81,84 @@ export interface TopologySnapshot {
   etag: string | null;
 }
 
+function addScope(params: URLSearchParams, selection: ScopeSelection) {
+  params.set("scopeFields", "true");
+  if (selection.path) {
+    params.set("scope", selection.path);
+    if (selection.mode !== "default") params.set("scopeMode", selection.mode);
+  }
+  return params;
+}
+
+export class ScopeProofError extends Error {}
+
+function verifyScopeHeaders(res: Response, selection: ScopeSelection, expectedMode?: string) {
+  if (!selection.path) return;
+  const mode = res.headers.get("X-Sage-Scope-Mode");
+  if (res.headers.get("X-Sage-Scope") !== selection.path ||
+      (mode !== "exact" && mode !== "subtree") ||
+      (selection.mode !== "default" && selection.mode !== mode) ||
+      (expectedMode !== undefined && mode !== expectedMode)) {
+    throw new ScopeProofError("服务器未确认请求的范围");
+  }
+}
+
+function verifyScope(data: { scope?: string; scopeMode?: string }, selection: ScopeSelection) {
+  if (selection.path && (data.scope !== selection.path ||
+      (data.scopeMode !== "exact" && data.scopeMode !== "subtree") ||
+      (selection.mode !== "default" && selection.mode !== data.scopeMode))) {
+    throw new ScopeProofError("服务器返回的范围与请求不符");
+  }
+}
+
+export class PublicationMismatch extends Error {
+  constructor() { super("搜索结果与图谱版本不一致，请重试搜索。"); }
+}
+
+function inScope(path: unknown, root: string, mode: string | undefined) {
+  return typeof path === "string" && (path === root || (mode === "subtree" && path.startsWith(root + ".")));
+}
+
+export async function searchConcepts(kb: string, token: string, query: string, selection: ScopeSelection,
+  graph: GraphData, signal: AbortSignal): Promise<string[]> {
+  const params = addScope(new URLSearchParams({ q: query, format: "json" }), selection);
+  const res = await request(kb, `/search?${params}`, "GET", undefined, token, signal);
+  const data = await readJson(res);
+  verifyScopeHeaders(res, selection, data.scopeMode);
+  verifyScope(data, selection);
+  if (!Array.isArray(data.results)) throw new Error("搜索响应格式无效");
+  if (selection.path && (!graph.publication || !data.publication)) throw new Error("服务器未确认范围版本");
+  if (data.scopeMode !== graph.scopeMode || data.publication !== graph.publication) throw new PublicationMismatch();
+  const nodes = new Map(graph.nodes.map(node => [node.id, node]));
+  return data.results.map((row: { id?: unknown; scope?: unknown }) => {
+    if (typeof row?.id !== "string") throw new Error("搜索响应格式无效");
+    const node = nodes.get(row.id);
+    if (!node) throw new PublicationMismatch();
+    if (selection.path && node.scope !== row.scope) throw new Error("搜索结果路径与图谱不一致");
+    return row.id;
+  });
+}
+
 export async function fetchTopology(
   kb: string, token: string, previous: TopologySnapshot | null, signal: AbortSignal,
+  selection: ScopeSelection = wholeKb,
 ): Promise<TopologySnapshot> {
-  const res = await request(kb, "/viz?view=topology", "GET", undefined, token, signal,
+  const res = await request(kb, `/viz?${addScope(new URLSearchParams({ view: "topology" }), selection)}`, "GET", undefined, token, signal,
     previous?.etag ? { "If-None-Match": previous.etag } : undefined);
   if (res.status === 304) {
     if (!previous?.etag) throw new Error("图谱缺少可复用的版本");
+    verifyScopeHeaders(res, selection, previous.data.scopeMode);
     return previous;
   }
   const etag = res.headers.get("ETag");
-  if (res.ok && etag && previous?.etag === etag) return previous;
   const data = await readJson(res);
   if (!Array.isArray(data?.nodes) || !Array.isArray(data.edges)) throw new Error("图谱数据格式无效");
+  verifyScope(data, selection);
+  verifyScopeHeaders(res, selection, data.scopeMode);
+  if (selection.path && (typeof data.publication !== "string" || !data.publication ||
+      !data.nodes.every((node: { scope?: string }) => inScope(node.scope, selection.path, data.scopeMode)))) {
+    throw new ScopeProofError("图谱缺少有效的范围或版本");
+  }
+  if (etag && previous?.etag === etag) return previous;
   return { data, etag };
 }

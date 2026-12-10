@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, fetchTopology, type TopologySnapshot } from "./api";
-import type { GraphData } from "./types";
+import { ApiError, ScopeProofError, fetchTopology, type TopologySnapshot } from "./api";
+import { wholeKb, type GraphData, type ScopeSelection } from "./types";
 
 interface GraphState {
   data: GraphData | null;
@@ -11,7 +11,7 @@ interface GraphState {
 
 // Each workspace polls with its own credentials and validator. Explicit refresh
 // supersedes an in-flight poll so a read started before an edit cannot win.
-export function createTopologyPoll(kb: string, token: string, publish: (state: GraphState) => void) {
+export function createTopologyPoll(kb: string, token: string, publish: (state: GraphState) => void, selection: ScopeSelection = wholeKb) {
   let snapshot: TopologySnapshot | null = null;
   let version = 0;
   let updated = "";
@@ -23,7 +23,7 @@ export function createTopologyPoll(kb: string, token: string, publish: (state: G
     const controller = new AbortController();
     pending = controller;
     try {
-      const next = await fetchTopology(kb, token, snapshot, controller.signal);
+      const next = await fetchTopology(kb, token, snapshot, controller.signal, selection);
       if (controller.signal.aborted) return;
       if (next !== snapshot) version++;
       snapshot = next;
@@ -31,7 +31,7 @@ export function createTopologyPoll(kb: string, token: string, publish: (state: G
       publish({ data: next.data, version, updated, error: null });
     } catch (e) {
       if (controller.signal.aborted) return;
-      if (e instanceof ApiError && (e.status === 401 || e.status === 403)) snapshot = null;
+      if (e instanceof ScopeProofError || (e instanceof ApiError && (e.status === 401 || e.status === 403))) snapshot = null;
       publish({ data: snapshot?.data ?? null, version, updated, error: String(e) });
     } finally {
       if (pending === controller) pending = null;
@@ -40,16 +40,16 @@ export function createTopologyPoll(kb: string, token: string, publish: (state: G
   return { refresh, cancel: () => pending?.abort() };
 }
 
-export function useGraphData(kb = "", token = "") {
-  const scope = useMemo(() => ({ kb, token }), [kb, token]);
+export function useGraphData(kb = "", token = "", selection: ScopeSelection = wholeKb) {
+  const scope = useMemo(() => ({ kb, token, selection }), [kb, token, selection]);
   const [result, setResult] = useState<(GraphState & { scope: typeof scope }) | null>(null);
-  const refreshNow = useRef<() => void>(null);
+  const refreshNow = useRef<() => Promise<void>>(null);
   const reload = useCallback(() => refreshNow.current?.(), []);
 
   useEffect(() => {
-    const poll = createTopologyPoll(scope.kb, scope.token, (state) => setResult({ ...state, scope }));
+    const poll = createTopologyPoll(scope.kb, scope.token, (state) => setResult({ ...state, scope }), scope.selection);
     const refresh = () => { void poll.refresh(); };
-    refreshNow.current = () => { void poll.refresh(true); };
+    refreshNow.current = () => poll.refresh(true);
     refresh();
     const timer = setInterval(() => {
       if (!document.hidden) refresh();

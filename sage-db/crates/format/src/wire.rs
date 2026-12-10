@@ -93,6 +93,8 @@ impl From<ControlStop> for WriteError {
 pub enum EncodeError {
     /// An invalid slug or session ordinal in a public checkpoint locator.
     InvalidCheckpointLocation,
+    /// Invalid dot-separated Term retrieval path.
+    InvalidTermScope,
     /// A string exceeded the `u32` length prefix.
     StringTooLong,
     /// A byte string exceeded the `u32` length prefix.
@@ -741,6 +743,8 @@ impl<'a> Reader<'a> {
 pub enum DecodeError {
     /// An invalid slug or session ordinal in a public checkpoint locator.
     InvalidCheckpointLocation,
+    /// Invalid dot-separated Term retrieval path.
+    InvalidTermScope,
     /// The buffer ended before the structure did.
     Truncated {
         /// Offset where the read began.

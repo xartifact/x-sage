@@ -1,3 +1,4 @@
+import { configuredScopeMode, type ScopeMode } from "@x-sage/service";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
@@ -36,6 +37,7 @@ export interface NativeStartup {
 interface DatabaseSpec {
   id: string;
   isDefault: boolean;
+  defaultScopeMode?: ScopeMode | undefined;
   url: string;
   kbUuid: string;
   kbSlug: string;
@@ -51,6 +53,7 @@ interface DatabaseSpec {
 interface Connected {
   id: string;
   isDefault: boolean;
+  defaultScopeMode?: ScopeMode | undefined;
   name: string;
   reader: NativeTermReader;
   sourceIdentity: string;
@@ -166,6 +169,7 @@ function loadSpecs(env: NodeJS.ProcessEnv): DatabaseSpec[] {
     return {
       id,
       isDefault: entry.isDefault,
+      defaultScopeMode: configuredScopeMode(entry.defaultScopeMode),
       url: field(entry, "url", label),
       kbUuid: field(entry, "kbUuid", label),
       kbSlug: field(entry, "kbSlug", label),
@@ -187,6 +191,7 @@ function flatSpec(env: NodeJS.ProcessEnv): DatabaseSpec {
   return {
     id: required(env, "X_SAGE_DB_KB_SLUG"),
     isDefault: true,
+    defaultScopeMode: configuredScopeMode(env.X_SAGE_DB_DEFAULT_SCOPE_MODE),
     url: required(env, "X_SAGE_DB_URL"),
     kbUuid: required(env, "X_SAGE_DB_KB_UUID"),
     kbSlug: required(env, "X_SAGE_DB_KB_SLUG"),
@@ -302,6 +307,7 @@ export async function connectNativeStartup(
     connected.push({
       id: spec.id,
       isDefault: spec.isDefault,
+      defaultScopeMode: spec.defaultScopeMode,
       name: spec.kbSlug,
       reader,
       sourceIdentity: spec.sourceIdentity,
@@ -348,7 +354,7 @@ export async function connectNativeStartup(
   await Promise.all(connected.map(({ ready }) => ready()));
 
   const catalog: NativeCatalog = {
-    knowledgeBases: connected.map(({ id, isDefault, name, reader }) => ({ id, isDefault, name, reader })),
+    knowledgeBases: connected.map(({ id, isDefault, name, reader, defaultScopeMode }) => ({ id, isDefault, name, reader, defaultScopeMode })),
   };
   const fallback = connected.find(({ isDefault }) => isDefault)!;
 

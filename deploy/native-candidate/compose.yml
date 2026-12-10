@@ -17,6 +17,7 @@ services:
       X_SAGE_DB_CATALOG: '${X_SAGE_BUN_CATALOG_FILE:+/run/x-sage-db-catalog.json}'
       X_SAGE_DB_URL: 'http://127.0.0.1:3901'
       X_SAGE_DB_KB_UUID: '${X_SAGE_DB_KB_UUID:-}'
+      X_SAGE_DB_DEFAULT_SCOPE_MODE: '${X_SAGE_DB_DEFAULT_SCOPE_MODE:-subtree}'
       X_SAGE_DB_KB_SLUG: '${X_SAGE_DB_KB_SLUG:-}'
       X_SAGE_DB_SOURCE_IDENTITY: '${X_SAGE_DB_SOURCE_IDENTITY:-}'
       X_SAGE_DB_EXPECTED_BUN_COMMIT: ${X_SAGE_DB_EXPECTED_BUN_COMMIT:?provide released Bun commit}

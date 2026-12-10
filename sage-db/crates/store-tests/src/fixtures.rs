@@ -72,6 +72,7 @@ pub fn extensions_full() -> Extensions {
 #[must_use]
 pub fn term_full() -> PersistTerm {
     PersistTerm {
+        scope: None,
         key: RecordKey::term(1),
         revision: RecordRevision::FIRST,
         retired: false,

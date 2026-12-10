@@ -403,7 +403,15 @@ fn emit_message(out: &mut String, message: &DescriptorProto, _parent: Option<&st
         }
     }
     ctor.push('}');
-    let ctor = ctor;
+    // Protobuf repeated fields lose presence in the DTO. Catch an explicitly
+    // empty alias paired with a nonempty list before that distinction disappears.
+    let alias_presence_check = if ty == "TermCreate" {
+        r#"if domains__seen && tags__seen && domains__.is_empty() != tags__.is_empty() {
+                return Err(A::Error::custom("tags and domains must match in authored order"));
+            }"#
+    } else {
+        ""
+    };
 
     let _ = write!(
         fields,
@@ -442,6 +450,7 @@ fn emit_message(out: &mut String, message: &DescriptorProto, _parent: Option<&st
          \x20                   GeneratedField::__Ignore(_) => unreachable!(\"the key visitor never yields __Ignore\"),\n\
          \x20               }}\n\
          \x20           }}\n\
+         \x20           {alias_presence_check}\n\
          \x20           let dto = {ctor};\n\
          \x20           let extent = crate::ingress::RetainedExtent::checked_retained_bytes(&dto)\n\
          \x20               .ok_or_else(|| {{\n\

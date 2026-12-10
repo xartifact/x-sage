@@ -27,6 +27,7 @@ export function formatConceptFile(concept: ConceptFile): string {
     id: frontmatter.id,
     atom: frontmatter.atom,
     layer: frontmatter.layer,
+    ...(frontmatter.scope === undefined ? {} : { scope: frontmatter.scope }),
     domain: frontmatter.domain,
     confidence: frontmatter.confidence,
     source: frontmatter.source,

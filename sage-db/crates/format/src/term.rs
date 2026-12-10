@@ -32,6 +32,7 @@
 //! | 13 | changed_fields | advisory, non-creation only |
 //! | 14 | extensions | advisory container, part of state |
 //! | 16–23 | slug, atom, layer, domains, source, confidence, triggers, body_ref | mandatory |
+//! | 155 | scope | optional retrieval path |
 //! | 169–170 | legacy source-file digest / revision | optional |
 //!
 //! ## What is not here
@@ -44,6 +45,8 @@
 use sage_db_types::identity::RecordRevision;
 use sage_db_types::ledger::SharedLedger;
 use sage_db_types::persist::{ActorOrigin, CommonFields, Extensions, RecordKind, TermRecord};
+
+use sage_db_types::persist::{MAX_SCOPE_BYTES, valid_term_scope};
 
 use crate::event::read_event;
 use crate::field::{
@@ -66,7 +69,7 @@ pub const TERM_RETIRED: u16 = 3;
 
 /// Field tags a term event may carry.
 const TERM_FIELDS: &[u16] = &[
-    1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 169, 170,
+    1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 155, 169, 170,
 ];
 
 /// Fields every term event must carry.
@@ -102,6 +105,7 @@ mod t {
     pub(crate) const CONFIDENCE: u16 = 21;
     pub(crate) const TRIGGERS: u16 = 22;
     pub(crate) const BODY_REF: u16 = 23;
+    pub(crate) const SCOPE: u16 = 155;
     pub(crate) const LEGACY_SOURCE_FILE: u16 = 169;
     pub(crate) const LEGACY_SOURCE_REVISION: u16 = 170;
 }
@@ -156,6 +160,13 @@ pub fn write_term(
     event: TermEvent,
     record: &TermRecord,
 ) -> Result<(), WriteError> {
+    if record
+        .scope
+        .as_deref()
+        .is_some_and(|scope| !valid_term_scope(scope))
+    {
+        return Err(WriteError::Data(crate::wire::EncodeError::InvalidTermScope));
+    }
     // Cross-field rules first, so an invalid record never reaches the bytes.
     if record.key.kind() != RecordKind::Term {
         return Err(WriteError::Data(crate::wire::EncodeError::IdOutOfRange {
@@ -308,6 +319,9 @@ pub fn write_term(
         write_str_list(w, v, MAX_TRIGGERS, MAX_TRIGGER_BYTES)
     })?;
     set.push(ledger, t::BODY_REF, record.body_ref, |w, v| w.bytes(&v))?;
+    set.push_opt(ledger, t::SCOPE, record.scope.as_deref(), |w, v| {
+        write_str(w, v, MAX_SCOPE_BYTES)
+    })?;
     set.push_opt(
         ledger,
         t::LEGACY_SOURCE_FILE,
@@ -433,6 +447,13 @@ pub fn read_term(
         }));
     }
 
+    let scope = opt_str(&event, t::SCOPE, MAX_SCOPE_BYTES, ledger)?;
+    if scope
+        .as_deref()
+        .is_some_and(|scope| !valid_term_scope(scope))
+    {
+        return Err(ReadError::Data(DecodeError::InvalidTermScope));
+    }
     let slug = str_field(&event, t::SLUG, MAX_SLUG_BYTES, ledger)?;
     let atom = str_field(&event, t::ATOM, MAX_ATOM_BYTES, ledger)?;
     let layer = {
@@ -520,6 +541,7 @@ pub fn read_term(
     Ok((
         kind,
         TermRecord {
+            scope,
             key,
             revision,
             retired,
@@ -640,6 +662,7 @@ mod tests {
 
     fn sample(revision: u64, retired: bool) -> TermRecord {
         TermRecord {
+            scope: None,
             key: RecordKey::term(7),
             revision: RecordRevision::new(revision).unwrap(),
             retired,
@@ -690,8 +713,49 @@ mod tests {
     }
 
     #[test]
+    fn scope_is_optional_and_validated_on_both_codec_paths() {
+        let mut record = sample(1, false);
+        let (legacy, _) = roundtrip(TermEvent::Created, &record);
+        assert!(
+            read_event(&mut Reader::new(&legacy), &mut Open)
+                .unwrap()
+                .field(t::SCOPE)
+                .is_none()
+        );
+        for path in [
+            "",
+            "A",
+            ".a",
+            "a.",
+            "a..b",
+            "a_b",
+            "é",
+            "a.b.c.d.e.f.g.h.i",
+            &"a".repeat(201),
+        ] {
+            record.scope = Some(path.to_owned());
+            assert!(matches!(
+                encode_with(&mut Open, |w| write_term(w, TermEvent::Created, &record)),
+                Err(WriteError::Data(crate::wire::EncodeError::InvalidTermScope))
+            ));
+        }
+        for path in ["a-b.0", "a.b.c.d.e.f.g.h", &"a".repeat(200)] {
+            record.scope = Some(path.to_owned());
+            let (mut bytes, decoded) = roundtrip(TermEvent::Created, &record);
+            assert_eq!(decoded.scope, record.scope);
+            // Scope is the last TLV of this fixture. Keep its framing intact.
+            *bytes.last_mut().unwrap() = b'_';
+            assert!(matches!(
+                read_term(&mut Reader::new(&bytes), &mut Open),
+                Err(ReadError::Data(DecodeError::InvalidTermScope))
+            ));
+        }
+    }
+
+    #[test]
     fn a_revised_term_carries_the_full_after_image() {
         let mut record = sample(2, false);
+        record.scope = Some("science.physics".into());
         record.legacy_id = Some("legacy-term-1".to_owned());
         record.legacy_source_path = Some("concepts/L1-core/sample-term.md".to_owned());
         record.legacy_content_digest = Some([0xAA; 32]);

@@ -54,7 +54,7 @@ import {
 import { cn } from "@/lib/utils";
 import { api, ApiError } from "./api";
 import { domainName } from "./graph-browser";
-import { EDGE_TYPES, EDGE_LABELS } from "./types";
+import { EDGE_TYPES, EDGE_LABELS, scopePathPattern } from "./types";
 import OperationResult from "./OperationResult";
 import {
   NativeWriter, checkpointCommand, createTermCommand, frontierCommand, readCheckpoint, readTerm, relationSubmission, reviewProposal, textSubmission,
@@ -204,7 +204,7 @@ export default function Workbench({
     [error, setError] = useState(""),
     [result, setResult] = useState<unknown>(null),
     [dirty, setDirty] = useState(false);
-  const [engine, setEngine] = useState<"legacy" | "native" | null>(null);
+  const [engine, setEngine] = useState<"legacy" | "native" | "public-native" | null>(null);
   const [baseline, setBaseline] = useState<NativeTerm | null>(null);
   const [proposalDetail, setProposalDetail] = useState<NativePreview | null>(null);
   const [reviewNote, setReviewNote] = useState("");
@@ -212,6 +212,7 @@ export default function Workbench({
   const [pending, setPending] = useState(false);
   const [pendingReview, setPendingReview] = useState<"approve" | "reject" | null>(null);
   const native = engine === "native";
+  const nativeCreate = native || engine === "public-native";
   const [id, setId] = useState(
     initialConceptId && ids.includes(initialConceptId)
       ? initialConceptId
@@ -224,7 +225,9 @@ export default function Workbench({
     priority: "medium",
     type: "depends-on",
   });
-  const selectedDomains = split(fields.domain ?? "");
+  const createMode = fields.createMode ?? (native ? "proposal" : "direct");
+  const proposeCreate = nativeCreate && createMode === "proposal";
+  const selectedDomains = [...new Set(split(fields.domain ?? ""))];
   const [kind, setKind] = useState("body"),
     [body, setBody] = useState(""),
     [revision, setRevision] = useState("");
@@ -253,7 +256,7 @@ export default function Workbench({
     const request = new AbortController();
     api("", "/health", "GET", undefined, "", request.signal).then(
       (data) => {
-        if (!request.signal.aborted) setEngine(data.engine === "sage-db" ? "native" : "legacy");
+        if (!request.signal.aborted) setEngine(data.authority === "sage-db" ? "public-native" : data.engine === "sage-db" ? "native" : "legacy");
       },
       () => {
         if (!request.signal.aborted) setError("暂时无法确认服务版本。请关闭后重新打开。");
@@ -358,7 +361,7 @@ export default function Workbench({
   }
 
   function run(path: string, method = "GET", value?: unknown, showResult = true) {
-    const credential = method === "GET" && native ? readToken : token;
+    const credential = method === "GET" && nativeCreate ? readToken : token;
     return operate(() => api(kb, path, method, value, credential), method !== "GET", showResult);
   }
 
@@ -372,7 +375,7 @@ export default function Workbench({
       setRevision(data.revision);
       setFields((old) => ({ ...old, atom: data.atom }));
     } else {
-      const data = await run(`/concepts/${encodeURIComponent(id)}/body`, "GET", undefined, false);
+      const data = await run(`/concepts/${encodeURIComponent(id)}/body?scopeFields=true`, "GET", undefined, false);
       if (!data) return;
       setBody(data.body);
       setRevision(data.revision);
@@ -432,6 +435,7 @@ export default function Workbench({
           <Input
             {...props}
             type={options.type ?? "text"}
+            {...(name === "scope" ? { pattern: scopePathPattern, maxLength: 200 } : {})}
             {...(name === "id" ? { pattern: "[a-z0-9][a-z0-9-]*" } : {})}
             {...(name === "atom" ? { maxLength: 200 } : {})}
           />
@@ -466,14 +470,14 @@ export default function Workbench({
     setDirty(true);
   };
   async function loadProposals() {
-    const data = await run("/proposals", "GET", undefined, false);
+    const data = await run(engine === "public-native" ? "/proposals?scopeFields=true" : "/proposals", "GET", undefined, false);
     if (data) {
       setProposals(native
         ? (data.proposals as NativeProposal[]).map((entry) => ({
             file: entry.id, status: entry.status, conceptId: entry.subject,
             canPreview: !entry.legacyId && ["concept-markdown", "relation-assert", "term-create"].includes(entry.kind),
           }))
-        : [...data.edges, ...data.atoms, ...data.bodies]);
+        : [...data.edges, ...data.atoms, ...data.bodies, ...(data.terms ?? []).map((term: Proposal) => ({ ...term, canPreview: true }))]);
       setListLoaded(true);
     }
   }
@@ -484,9 +488,9 @@ export default function Workbench({
     setReviewNote("");
     const item = proposals.find((proposal) => proposal.file === name);
     const path = `/proposals/${encodeURIComponent(name)}`;
-    if (native && item?.canPreview) {
+    if (item?.canPreview) {
       setResult(null);
-      const data = await run(path + "?preview=true", "GET", undefined, false);
+      const data = await run(path + "?preview=true&scopeFields=true", "GET", undefined, false);
       if (data?.proposal?.id === name && data.preview && data.proposal.status === "pending") {
         setProposalDetail(data);
         setReviewed(name);
@@ -494,6 +498,33 @@ export default function Workbench({
     } else {
       const data = await run(path);
       if (!native && data?.proposal?.status === "pending" && data.applies !== false) setReviewed(name);
+    }
+  }
+  async function decideProposal(decision: "approve" | "reject") {
+    const detail = proposalDetail;
+    const approve = decision === "approve";
+    const confirmed = approve
+      ? await ask(`合并提案 ${file}？`, "请确认已阅读提案内容。通过后将应用这次修改。", "确认合并")
+      : await ask("拒绝此提案？", "拒绝后将保留提案和审阅记录。", "确认拒绝");
+    if (!confirmed) return;
+    let data;
+    if (detail && native) {
+      setPendingReview(decision);
+      data = await operate(() => writer.write("ReviewProposal",
+        JSON.stringify([kb, file, detail.proposal.revision, detail.payloadSha256, decision, reviewNote]),
+        token, async () => reviewProposal(detail, approve ? "DECISION_APPROVE" : "DECISION_REJECT", reviewNote)), true);
+    } else if (detail) {
+      data = await run(`/proposals/${encodeURIComponent(file)}/review`, "POST", {
+        decision, note: reviewNote, revision: detail.proposal.revision, payloadSha256: detail.payloadSha256,
+      });
+    } else if (approve) {
+      data = await run("/proposals/merge", "POST", { file });
+    }
+    if (data) {
+      const status = data.status?.replace(/^PROPOSAL_STATUS_/, "").toLowerCase() ?? (approve ? "approved" : "rejected");
+      setReviewed("");
+      setProposalDetail(null);
+      setProposals(old => old.map(p => p.file === file ? { ...p, status } : p));
     }
   }
   return (
@@ -584,21 +615,24 @@ export default function Workbench({
                         atom: fields.atom ?? "",
                         body: fields.molecule ?? "",
                         layer: Number(fields.layer),
-                        domains: [...new Set(selectedDomains)],
+                        domains: selectedDomains, tags: selectedDomains,
+                        ...(fields.scope ? { scope: fields.scope } : {}),
                         triggers: split(fields.triggers ?? ""),
                         confidence: ["contested", "hypothetical", "confirmed"].indexOf(fields.confidence ?? ""),
                         source: ["personal", "domain", "synthesis"].indexOf(fields.source ?? ""),
                         reason: fields.reason ?? "",
                         declaredAuthor: "",
                       };
-                      const data = native
+                      const data = native && proposeCreate
                         ? await operate(() => writer.write("SubmitProposal",
                             JSON.stringify([kb, "term-create", draft]), token,
                             () => createTermCommand(kb, readToken, draft)), true)
-                        : await run("/concepts", "POST", {
+                        : await run(proposeCreate ? "/proposals" : "/concepts", "POST", {
+                            ...(proposeCreate ? { kind: "term-create", reason: draft.reason } : {}),
                             frontmatter: {
                               id: fields.id, atom: fields.atom, layer: Number(fields.layer),
-                              domain: draft.domains, triggers: draft.triggers,
+                              tags: draft.domains, domain: draft.domains, triggers: draft.triggers,
+                              ...(fields.scope ? { scope: fields.scope } : {}),
                               confidence: fields.confidence, source: fields.source, edges: [],
                             },
                             body: fields.molecule,
@@ -611,10 +645,13 @@ export default function Workbench({
                           priority: "medium",
                           type: "depends-on",
                         });
-                        if (!native) setId(data.id);
+                        if (!proposeCreate) setId(data.id);
                       }
                     }}
                   >
+                    {nativeCreate && <Choice label="创建方式" value={createMode}
+                      options={[{ value: "proposal", label: "提交新增提案" }, { value: "direct", label: "直接创建" }]}
+                      onChange={(value) => change("createMode", value)} disabled={busy || pending} />}
                     {input("id", "概念 ID", {
                       hint: "小写英文、数字或连字符；创建后用于引用。",
                       placeholder: "例如 budgeted-concept-activation",
@@ -650,12 +687,16 @@ export default function Workbench({
                     </div>
                     <div className="grid gap-4 sm:grid-cols-2">
                       <div className="space-y-2">
-                        {input("domain", "领域", {
+                        {input("scope", "范围路径", {
+                          required: false, placeholder: "science.physics",
+                          hint: "可选。用点分隔层级，最多 8 段。",
+                        })}
+                        {input("domain", "主题标签", {
                           placeholder: "engineering, product",
-                          hint: "可选择已有领域，或用逗号分隔多个领域 ID。",
+                          hint: "可选择已有标签，或用逗号分隔多个标签。",
                         })}
                         {domains.length > 0 && (
-                          <div className="flex flex-wrap gap-1.5" role="group" aria-label="已有领域">
+                          <div className="flex flex-wrap gap-1.5" role="group" aria-label="已有主题标签">
                             {domains.map((domain) => {
                               const selected = selectedDomains.includes(domain);
                               return (
@@ -705,9 +746,9 @@ export default function Workbench({
                       onChange={(value) => change("source", value)}
                       disabled={busy}
                     />
-                    {native && input("reason", "新增理由", { multiline: true })}
-                    {native && <p className="text-xs text-muted-foreground">审批通过后才会创建概念。</p>}
-                    {submit(native ? "提交新增提案" : "创建概念")}
+                    {proposeCreate && input("reason", "新增理由", { multiline: true })}
+                    {proposeCreate && <p className="text-xs text-muted-foreground">审批通过后才会创建概念。</p>}
+                    {submit(proposeCreate ? "提交新增提案" : "创建概念")}
                   </form>
                 )}
                 {tab === "proposal" && (
@@ -908,7 +949,7 @@ export default function Workbench({
                         </Button>
                       ))}
                     </div>
-                    {native && proposalDetail && (
+                    {proposalDetail && (
                       <section aria-label="原生提案内容" className="space-y-2 rounded-lg border p-3">
                         {proposalDetail.preview.kind === "concept-markdown" ? (
                           <>
@@ -926,7 +967,8 @@ export default function Workbench({
                             <p className="text-xs text-muted-foreground">
                               L{proposalDetail.preview.layer} · {proposalDetail.preview.confidence} · {proposalDetail.preview.source}
                             </p>
-                            <p>{proposalDetail.preview.domains.join("、")}</p>
+                            <p>范围路径 · {proposalDetail.preview.scope ?? "未设置"}</p>
+                            <p>主题标签 · {(proposalDetail.preview.tags ?? proposalDetail.preview.domains).join("、")}</p>
                             <p>{proposalDetail.preview.triggers.join("、")}</p>
                             <p>{proposalDetail.preview.reason}</p>
                             <MarkdownPreview content={proposalDetail.preview.body} />
@@ -942,7 +984,7 @@ export default function Workbench({
                         )}
                       </section>
                     )}
-                    {native && reviewed === file && proposalDetail && (
+                    {reviewed === file && proposalDetail && (
                       <Field label="审阅说明">
                         <Textarea aria-label="审阅说明" rows={3} value={reviewNote}
                           onChange={(event) => setReviewNote(event.target.value)} disabled={busy || pending} />
@@ -950,57 +992,15 @@ export default function Workbench({
                     )}
                     {file && (
                       <div className="flex justify-end gap-2">
-                        {native && proposalDetail && (
+                        {proposalDetail && (
                           <Button variant="outline" disabled={busy || !reviewNote.trim() || (pending && pendingReview !== "reject") || reviewed !== file}
-                            onClick={async () => {
-                              const detail = proposalDetail;
-                              if (!(await ask("拒绝此提案？", "拒绝后将保留提案和审阅记录。", "确认拒绝"))) return;
-                              setPendingReview("reject");
-                              const data = await operate(() => writer.write("ReviewProposal",
-                                JSON.stringify([kb, file, detail.proposal.revision, detail.payloadSha256, "reject", reviewNote]),
-                                token, async () => reviewProposal(detail, "DECISION_REJECT", reviewNote)), true);
-                              if (data) {
-                                setReviewed("");
-                                setProposals((old) => old.map((p) => p.file === file
-                                  ? { ...p, status: data.status?.replace(/^PROPOSAL_STATUS_/, "").toLowerCase() ?? p.status }
-                                  : p));
-                              }
-                            }}>
+                            onClick={() => void decideProposal("reject")}>
                             拒绝提案
                           </Button>
                         )}
                         <Button
-                          disabled={busy || (pending && pendingReview !== "approve") || reviewed !== file || (native && (!proposalDetail || !reviewNote.trim()))}
-                          onClick={async () => {
-                            if (
-                              await ask(
-                                "合并此提案？",
-                                native ? "请确认已阅读提案内容。通过后将按当前修订基线应用。" :
-                                  "请确认已阅读下方差异。合并后，正式概念将使用这份修订内容。",
-                                "确认合并",
-                              )
-                            ) {
-                              const detail = proposalDetail;
-                              if (native) setPendingReview("approve");
-                              const data = native && detail
-                                ? await operate(() => writer.write("ReviewProposal",
-                                    JSON.stringify([kb, file, detail.proposal.revision, detail.payloadSha256, "approve", reviewNote]),
-                                    token, async () => reviewProposal(detail, "DECISION_APPROVE", reviewNote)), true)
-                                : await run("/proposals/merge", "POST", { file });
-                              if (data) {
-                                setReviewed("");
-                                setProposals((old) =>
-                                  old.map((p) =>
-                                    p.file === file
-                                      ? { ...p, status: native
-                                            ? (data.status?.replace(/^PROPOSAL_STATUS_/, "").toLowerCase() ?? p.status)
-                                            : "approved" }
-                                      : p,
-                                  ),
-                                );
-                              }
-                            }
-                          }}
+                          disabled={busy || (pending && pendingReview !== "approve") || reviewed !== file || (!!proposalDetail && !reviewNote.trim())}
+                          onClick={() => void decideProposal("approve")}
                         >
                           <Check />
                           合并已审阅提案

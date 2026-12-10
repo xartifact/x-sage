@@ -865,6 +865,14 @@ fn commit_core<F: FileSystem>(
                 })?;
             let relations = initial_relations(&request.assertions, ledger)?;
             let mut draft = term_draft(term)?;
+            if let Some(path) = request.scope.as_deref() {
+                if draft.scope.is_some_and(|inner| inner != path) {
+                    return Err(CommandRefusal::MalformedField {
+                        field: "direct_concept_create.scope",
+                    });
+                }
+                draft.scope = Some(path);
+            }
             if let Some(body) = direct_body {
                 if !draft.body.is_empty() {
                     return Err(CommandRefusal::UnsupportedShape {
@@ -1278,7 +1286,12 @@ fn term_draft(
         atom: &term.atom,
         body: &term.body,
         layer,
-        domains: &term.domains,
+        scope: term.scope.as_deref(),
+        domains: if term.tags.is_empty() {
+            &term.domains
+        } else {
+            &term.tags
+        },
         confidence,
         source,
         triggers: &term.triggers,

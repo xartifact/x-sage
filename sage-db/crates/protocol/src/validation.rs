@@ -806,6 +806,9 @@ fn validate_commit_with_walk<'a>(
                 detail: "is required",
             })?;
             walk.term_create(term)?;
+            if let Some(scope) = &create.scope {
+                walk.field("direct_concept_create.scope", scope)?;
+            }
             walk.begin_collection("direct_concept_create.assertions", create.assertions.len())?;
             for assertion in &create.assertions {
                 walk.begin_collection("direct_concept_create.assertion", 1)?;
@@ -987,15 +990,27 @@ impl Walk<'_> {
         ] {
             self.field(name, value)?;
         }
+        if let Some(scope) = &term.scope {
+            self.field("term_create.scope", scope)?;
+        }
         for (name, values) in [
             ("term_create.domains", &term.domains),
             ("term_create.triggers", &term.triggers),
-        ] {
+        ]
+        .into_iter()
+        .chain((!term.tags.is_empty()).then_some(("term_create.tags", &term.tags)))
+        {
             self.begin_collection(name, values.len())?;
             for value in values {
                 self.control()?;
                 self.field(name, value)?;
             }
+        }
+        if !term.tags.is_empty() && !term.domains.is_empty() && term.tags != term.domains {
+            return Err(ValidationError::Malformed {
+                field: "term_create.tags",
+                detail: "tags and domains must match in authored order",
+            });
         }
         Ok(())
     }

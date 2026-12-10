@@ -219,8 +219,8 @@ pub const ADVISORY_FIELDS: [u16; 2] = [13, 14];
 
 /// Exact field tags registered in format major 0.
 ///
-/// A table, not a range: `storage-format` §6 assigns 107 specific tags with deliberate
-/// holes (24, 36–47, 52–63, 71–79, 87–95, 102–111, 117–127, 131, 134–143, 155–159,
+/// A table, not a range: `storage-format` §6 assigns specific tags with deliberate
+/// holes (24, 36–47, 52–63, 71–79, 87–95, 102–111, 117–127, 131, 134–143, 156–159,
 /// 167, 174–175, 188–191, 207+). A dense `1..=N` test accepts unassigned tags, which is
 /// worse than useless: it turns "this major has no meaning for tag 24" into "tag 24 is
 /// fine", and then a record codec silently ignores authoritative bytes.
@@ -230,9 +230,9 @@ pub const REGISTERED_FIELDS: &[u16] = &[
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 18, 19, 20, 21, 22, 23, 32, 33, 34, 48,
     49, 50, 64, 65, 66, 67, 68, 69, 70, 80, 81, 82, 83, 84, 85, 86, 96, 97, 98, 99, 100, 101, 112,
     113, 114, 115, 116, 128, 129, 130, 132, 133, 144, 145, 146, 147, 148, 149, 150, 151, 152, 153,
-    154, 160, 161, 162, 163, 164, 165, 166, 168, 169, 170, 171, 172, 173, 176, 177, 178, 179, 180,
-    181, 182, 183, 184, 185, 186, 187, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203,
-    204, 205, 206,
+    154, 155, 160, 161, 162, 163, 164, 165, 166, 168, 169, 170, 171, 172, 173, 176, 177, 178, 179,
+    180, 181, 182, 183, 184, 185, 186, 187, 192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202,
+    203, 204, 205, 206,
 ];
 
 /// Whether `tag` is a field this major actually assigns a meaning to.
@@ -411,7 +411,7 @@ mod tests {
         assert!(is_registered_field(99), "99 is registered (dimensions)");
         // Unassigned tags inside the numeric span must also be refused.
         for hole in [
-            24u16, 36, 47, 52, 71, 87, 102, 117, 131, 134, 155, 167, 174, 188, 207,
+            24u16, 36, 47, 52, 71, 87, 102, 117, 131, 134, 156, 167, 174, 188, 207,
         ] {
             assert!(!is_registered_field(hole), "unassigned tag {hole} accepted");
         }

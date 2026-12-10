@@ -1,5 +1,6 @@
 import { readFile, stat } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
+import { configuredScopeMode, type ScopeMode } from "./scope.ts";
 import type { KbContext } from "./kb.ts";
 
 export class CatalogUnavailableError extends Error {}
@@ -8,6 +9,7 @@ export interface CatalogEntry {
   id: string;
   name: string;
   root: string;
+  defaultScopeMode?: ScopeMode | undefined;
 }
 
 /** The registry is operator-owned configuration, never a client-supplied path. */
@@ -43,7 +45,7 @@ export async function catalog(ctx: KbContext): Promise<CatalogEntry[]> {
         throw new Error();
       ids.add(item.id);
       roots.add(root);
-      entries.push({ id: item.id, name: item.name || item.id, root });
+      entries.push({ id: item.id, name: item.name || item.id, root, defaultScopeMode: configuredScopeMode(item.defaultScopeMode) });
     }
     return entries;
   } catch {

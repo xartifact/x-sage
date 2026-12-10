@@ -37,3 +37,14 @@ test('manifest results use the same table renderer', () => {
   expect(html).toContain('<table');
   expect(html).not.toContain('<pre');
 });
+
+test("a proposal receipt distinguishes pending, approved and rejected from direct creation", () => {
+  for (const [value, message] of [
+    [{ id: "prp_1" }, "等待审阅"],
+    [{ id: "prp_1", status: "approved" }, "已合并"],
+    [{ id: "prp_1", status: "rejected" }, "已拒绝"],
+    [{ id: "created-term" }, "已创建概念"],
+  ] as const) {
+    expect(renderToStaticMarkup(<OperationResult value={value} />)).toContain(message);
+  }
+});

@@ -41,12 +41,13 @@ const MAX_SEMANTIC_ROWS: usize = Budget::DEFAULT.max_rows as usize;
 pub(crate) fn serve<'a, F: FileSystem>(
     store: &'a mut Store<F>,
     grants: &Grants<'_>,
-    graph_cache: &'a mut GraphCache,
+    caches: (&'a mut GraphCache, &mut crate::scope_index::ScopeIndex),
     head: &Head<'_>,
     socket: &TcpStream,
     control: &Deadline,
     ledger: &mut AttemptLedger<'_>,
 ) -> Result<(), Failure> {
+    let (graph_cache, index) = caches;
     grants
         .authorize(store.kb_uuid(), Capability::Read, ledger)
         .map_err(crate::runtime::auth_error)?;
@@ -62,10 +63,43 @@ pub(crate) fn serve<'a, F: FileSystem>(
         .map(|value| decode_component(value, &mut kb_buffer, true))
         .transpose()?;
     let viz = matches!(head.route, Route::Viz);
+    let mut scope_buf = [0; crate::scope_index::PATH_BYTES];
+    let scope = if viz || matches!(head.route, Route::Graph) {
+        crate::scope_index::Scope::parse(query, &mut scope_buf)?
+    } else {
+        None
+    };
+    if scope.is_some() {
+        crate::scope_index::check_kb(store, kb, basis, ledger)?;
+        index.prepare(store, basis, ledger)?;
+    }
+    let topology = viz && parameter(query, "view") == Some("topology");
     let stats = viz && format(head) == Format::Text;
     let rebuild = matches!(head.route, Route::GraphRebuild);
-    let bodies = if viz && !stats || rebuild {
-        let refs = body_plan(store, basis, kb, !rebuild, ledger)?;
+    let bodies = if viz && !stats && !topology || rebuild {
+        let refs = if let Some(scope) = scope {
+            let mut refs = Vec::new();
+            for key in index.keys(scope) {
+                let FoldedRecord::Term(term) =
+                    crate::scope_index::record(store, basis, key, ledger)?
+                else {
+                    return Err(Failure::internal());
+                };
+                crate::activation::push_row(
+                    &mut refs,
+                    BodyRef {
+                        key,
+                        digest: term.body_ref,
+                    },
+                    MAX_TERMS,
+                    "visualisation exceeds its node ceiling",
+                    ledger,
+                )?;
+            }
+            refs
+        } else {
+            body_plan(store, basis, kb, !rebuild, ledger)?
+        };
         if rebuild {
             return Err(Failure::new(
                 "409 Conflict",
@@ -77,6 +111,48 @@ pub(crate) fn serve<'a, F: FileSystem>(
     } else {
         Vec::new()
     };
+    let options = VizOptions {
+        stats,
+        topology,
+        scope,
+        basis: publication(head).then_some(basis),
+    };
+    let semantic =
+        matches!(head.route, Route::Graph) && parameter(query, "semantic") == Some("true");
+    if let Some(scope) = scope
+        && !semantic
+    {
+        let csr = graph_cache
+            .base_graph(store, Expectation::at(basis.kb_uuid, basis.version), ledger)
+            .map_err(snapshot_error)?;
+        let graph = Projection::scoped(
+            csr,
+            |key, work| {
+                use sage_db_types::snapshot::RecordRef;
+                match crate::scope_index::record(store, basis, key, work)? {
+                    FoldedRecord::Term(term) => Ok(RecordRef::Term(term)),
+                    FoldedRecord::Assertion(edge) => Ok(RecordRef::Assertion(edge)),
+                    _ => Err(Failure::internal()),
+                }
+            },
+            index.keys(scope),
+            ledger,
+        )?;
+        if !viz {
+            let edges = authored_edges(&graph, graph.edges.len(), ledger)?;
+            let value = graph_reply(&graph, edges, Some(scope), None, ledger)?;
+            return send_graph(socket, head, basis, &value, control, ledger);
+        }
+        return visualise(
+            csr.rules().profile(),
+            &graph,
+            &bodies,
+            options,
+            socket,
+            control,
+            ledger,
+        );
+    }
     // One semantic validation per publication, not per displayed source: the graph and
     // the pass recorded on it are retained by the service cache.
     let snapshot = Snapshot::open_cached(
@@ -96,23 +172,84 @@ pub(crate) fn serve<'a, F: FileSystem>(
     let graph = Projection::collect(&snapshot, ledger)?;
     graph.check_kb(kb)?;
     if viz {
-        return visualise(&snapshot, &graph, &bodies, stats, socket, control, ledger);
+        return visualise(
+            snapshot.rules().profile,
+            &graph,
+            &bodies,
+            options,
+            socket,
+            control,
+            ledger,
+        );
     }
-    let mut nodes = reserve(graph.nodes.len(), ledger)?;
-    for vertex in &graph.nodes {
-        push(&mut nodes, Node::from(vertex.term), ledger)?;
-    }
-    let semantic = parameter(query, "semantic") == Some("true");
+    let selected = if let Some(scope) = scope {
+        let mut slugs = reserve(graph.nodes.len(), ledger)?;
+        for key in index.keys(scope) {
+            let i = graph.index(key, ledger)?;
+            push(&mut slugs, graph.nodes[i].term.slug.as_str(), ledger)?;
+        }
+        slugs.sort_unstable();
+        Some(slugs)
+    } else {
+        None
+    };
     let edges = if semantic {
         semantic_edges(&snapshot, &graph, control, ledger)?
     } else {
         authored_edges(&graph, graph.edges.len(), ledger)?
     };
+    let value = graph_reply(&graph, edges, scope, selected.as_deref(), ledger)?;
+    send_graph(socket, head, basis, &value, control, ledger)
+}
+
+fn send_graph(
+    socket: &TcpStream,
+    head: &Head<'_>,
+    basis: ViewBasis,
+    value: &GraphReply<'_>,
+    control: &Deadline,
+    ledger: &mut AttemptLedger<'_>,
+) -> Result<(), Failure> {
     if publication(head) {
-        return respond_publication(socket, basis, &GraphReply { nodes, edges }, control, ledger);
+        return respond_publication(socket, basis, value, control, ledger);
     }
-    reply(socket, JSON, control, ledger, |out| {
-        json(out, &GraphReply { nodes, edges })
+    reply(socket, JSON, control, ledger, |out| json(out, value))
+}
+
+/// Derivation is global. Display membership applies only to endpoints after evaluation.
+/// Witness IDs identify premises on the committed publication, even when their
+/// intermediates are outside the displayed node set.
+fn graph_reply<'a>(
+    graph: &Projection<'a>,
+    mut edges: Vec<GraphEdge<'a>>,
+    scope: Option<crate::scope_index::Scope<'a>>,
+    selected: Option<&[&str]>,
+    ledger: &mut dyn SharedLedger,
+) -> Result<GraphReply<'a>, Failure> {
+    let mut nodes = reserve(graph.nodes.len(), ledger)?;
+    for vertex in &graph.nodes {
+        step(ledger)?;
+        if selected.is_none_or(|slugs| slugs.binary_search(&vertex.term.slug.as_str()).is_ok()) {
+            push(&mut nodes, Node::from(vertex.term), ledger)?;
+        }
+    }
+    if let Some(slugs) = selected {
+        let contains = |slug: &str| slugs.binary_search(&slug).is_ok();
+        let mut kept = 0;
+        for i in 0..edges.len() {
+            step(ledger)?;
+            let edge = edges[i];
+            if contains(edge.from) && contains(edge.target) {
+                edges[kept] = edge;
+                kept += 1;
+            }
+        }
+        edges.truncate(kept);
+    }
+    Ok(GraphReply {
+        nodes,
+        edges,
+        scope,
     })
 }
 
@@ -171,6 +308,8 @@ impl<'a> GraphEdge<'a> {
 
 #[derive(Serialize)]
 struct GraphReply<'a> {
+    #[serde(flatten)]
+    scope: Option<crate::scope_index::Scope<'a>>,
     nodes: Vec<Node<'a>>,
     edges: Vec<GraphEdge<'a>>,
 }
@@ -634,7 +773,8 @@ struct VizNode<'a> {
     node: Node<'a>,
     source: &'static str,
     triggers: &'a [String],
-    molecule: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    molecule: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -646,19 +786,28 @@ struct VizEdge<'a> {
 
 #[derive(Serialize)]
 struct VizReply<'a> {
+    #[serde(flatten)]
+    scope: Option<crate::scope_index::Scope<'a>>,
     nodes: Vec<VizNode<'a>>,
     edges: Vec<VizEdge<'a>>,
     meta: VizMeta<'a>,
 }
 
+struct VizOptions<'a> {
+    stats: bool,
+    topology: bool,
+    scope: Option<crate::scope_index::Scope<'a>>,
+    basis: Option<ViewBasis>,
+}
+
 fn visualise(
-    snapshot: &impl SnapshotView,
+    profile: RuleProfile,
     graph: &Projection<'_>,
     bodies: &[(RecordKey, CommittedBlob)],
-    stats: bool,
+    options: VizOptions<'_>,
     socket: &TcpStream,
     deadline: &Deadline,
-    ledger: &mut dyn SharedLedger,
+    ledger: &mut AttemptLedger<'_>,
 ) -> Result<(), Failure> {
     let mut layers = [0; 4];
     let mut confidence_counts = ConfidenceCounts::default();
@@ -672,7 +821,6 @@ fn visualise(
         }
     }
     let mut types = [false; 7];
-    let profile: RuleProfile = snapshot.rules().profile;
     let mut mirrors = 0;
     for edge in &graph.edges {
         step(ledger)?;
@@ -708,7 +856,7 @@ fn visualise(
             l3: layers[3],
         },
     };
-    if stats {
+    if options.stats {
         return reply(socket, TEXT, deadline, ledger, |out| {
             writeln!(out, "concepts: {}", meta.concept_count)?;
             writeln!(
@@ -728,29 +876,34 @@ fn visualise(
         });
     }
 
-    if bodies.len() != graph.nodes.len() {
+    if !options.topology && bodies.len() != graph.nodes.len() {
         return Err(Failure::internal());
     }
     let mut nodes = reserve(graph.nodes.len(), ledger)?;
     for vertex in &graph.nodes {
         let term = vertex.term;
-        let mut body = None;
-        for (key, content) in bodies {
-            step(ledger)?;
-            if *key == term.key {
-                body = Some(content);
-                break;
+        let molecule = if options.topology {
+            None
+        } else {
+            let mut body = None;
+            for (key, content) in bodies {
+                step(ledger)?;
+                if *key == term.key {
+                    body = Some(content);
+                    break;
+                }
             }
-        }
-        let raw = body.ok_or_else(Failure::internal)?.as_bytes();
-        let raw = std::str::from_utf8(raw).map_err(|_| Failure::internal())?;
+            let raw = body.ok_or_else(Failure::internal)?.as_bytes();
+            let raw = std::str::from_utf8(raw).map_err(|_| Failure::internal())?;
+            Some(trim_markdown(raw))
+        };
         push(
             &mut nodes,
             VizNode {
                 node: Node::from(term),
                 source: source_label(term.source),
                 triggers: &term.triggers,
-                molecule: trim_markdown(raw),
+                molecule,
             },
             ledger,
         )?;
@@ -777,10 +930,19 @@ fn visualise(
             )?;
         }
     }
+    let reply = VizReply {
+        scope: options.scope,
+        nodes,
+        edges,
+        meta,
+    };
+    if let Some(basis) = options.basis {
+        return respond_publication(socket, basis, &reply, deadline, ledger);
+    }
     let mut buffer = reserve(MAX_VIZ_BYTES, ledger)?;
     buffer.resize(MAX_VIZ_BYTES, 0);
     http::respond_prepaid(socket, JSON, &mut buffer, deadline, ledger, |out| {
-        json(out, &VizReply { nodes, edges, meta })
+        json(out, &reply)
     })
     .map_err(render_error)
 }
@@ -849,6 +1011,45 @@ mod tests {
         shown.sort();
         expected.sort();
         assert_eq!(shown, expected);
+    }
+
+    #[test]
+    fn scoped_semantic_graph_preserves_a_dependency_through_an_unselected_term() {
+        let mut chain = Chain::depends_on(1, 2);
+        for (term, scope) in chain.terms.iter_mut().zip(["science", "other", "science"]) {
+            term.scope = Some(scope.into());
+        }
+        let view = chain.view();
+        let projection = Projection::fixture(&chain.terms, &chain.assertions);
+        let mut ledger = AttemptLedger::open(32 << 20, 1_000_000, &RunToCompletion).unwrap();
+        let edges = semantic_edges(&view, &projection, &Deadline::new(), &mut ledger)
+            .ok()
+            .unwrap();
+        let mut buf = [0; crate::scope_index::PATH_BYTES];
+        let scope = crate::scope_index::Scope::parse("scope=science&scopeMode=exact", &mut buf)
+            .ok()
+            .flatten()
+            .unwrap();
+        let visible: Vec<_> = chain
+            .terms
+            .iter()
+            .filter(|term| term.scope.as_deref() == Some(scope.scope))
+            .map(|term| term.slug.as_str())
+            .collect();
+        let reply =
+            super::graph_reply(&projection, edges, Some(scope), Some(&visible), &mut ledger)
+                .ok()
+                .unwrap();
+        assert_eq!(reply.nodes.len(), 2);
+        assert_eq!(reply.edges.len(), 1);
+        let edge = serde_json::to_value(reply.edges[0]).unwrap();
+        assert_eq!(edge["from"], visible[0]);
+        assert_eq!(edge["target"], visible[1]);
+        assert_eq!(edge["derived"], serde_json::json!(["c000-01"]));
+        assert_eq!(
+            reply.nodes.iter().map(|n| n.id).collect::<Vec<_>>(),
+            visible
+        );
     }
 
     /// Pruning must not let a publication skip the whole-graph rule check.

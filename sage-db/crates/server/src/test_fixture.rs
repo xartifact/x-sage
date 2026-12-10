@@ -67,6 +67,7 @@ fn common() -> CommonFields {
 
 fn term_record(id: u32, layer: SemanticLayer, slug: &str) -> TermRecord {
     TermRecord {
+        scope: None,
         key: RecordKey::term(id),
         revision: RecordRevision::FIRST,
         retired: false,

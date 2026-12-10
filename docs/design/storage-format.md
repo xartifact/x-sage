@@ -488,7 +488,8 @@ P1 起的单调修订，后者只在导入记录上保留原值（data-model §2
 | 152 | `model_dimensions` | u32 | 1..=4096 | must | 必有 | Model |
 | 153 | `legacy_frontier_ref` | 32 B | — | opt（KbMetadataUpdated） | 有值必现 | 旧 Frontier 文档原始字节的 SHA-256 |
 | 154 | 公共 session 定位 | str + u64 | slug 和正的 JS 安全整数 | conditional | 与 48、132 互斥 | SessionCheckpoint |
-| 155–159 | 保留 | — | — | — | — | — |
+| 155 | `scope` | str | ≤ 200 B，1–8 个非空 `[a-z0-9-]+` 段，以点连接 | opt | 一经赋值，后续修订须保留原值 | Term |
+| 156–159 | 保留 | — | — | — | — | — |
 | 160 | `from_profile` | u16 | 0 legacy-v1 / 1 formal-v1 | must（RuleProfileChanged） | 必有 | RuleConfig |
 | 161 | `to_profile` | u16 | 同上 | must（RuleProfileChanged） | 必有 | RuleConfig |
 | 162 | `dry_run_report_ref` | bytes32 | — | conditional | 可缺省 | RuleConfig |
@@ -620,9 +621,9 @@ Field := tag:u16 | flags:u16 | encoded_len:u32 | value[encoded_len]
 
 | tag | 事件 | 键/记录 | 专属必现 | 专属条件 |
 |---|---|---|---|---|
-| 1 | TermCreated | kind 1 | 2,4,16,17,18,19,20,21,22,23 | 10,11,12,169,170（导入）；7 |
-| 2 | TermRevised | kind 1 | 2,4,9,16,17,18,19,20,21,22,23 | 10,11,12,14（有值必现）；13；7 |
-| 3 | TermRetired | kind 1 | 2,4,9,16,17,18,19,20,21,22,23 | 10,11,12,14（有值必现）；13；7（必） |
+| 1 | TermCreated | kind 1 | 2,4,16,17,18,19,20,21,22,23 | 155（已定位）；10,11,12,169,170（导入）；7 |
+| 2 | TermRevised | kind 1 | 2,4,9,16,17,18,19,20,21,22,23 | 155（已定位）；10,11,12,14（有值必现）；13；7 |
+| 3 | TermRetired | kind 1 | 2,4,9,16,17,18,19,20,21,22,23 | 155（已定位）；10,11,12,14（有值必现）；13；7（必） |
 | 16 | AssertionCreated | kind 2 | 2,3,4,21,32,33,34 | 10,12；7 |
 | 17 | AssertionRevised | kind 2 | 2,3,4,9,21,32,33,34 | 10,12,14（有值必现）；13；7 |
 | 18 | AssertionRetracted | kind 2 | 2,3,4,9,21,32,33,34 | 10,12,14（有值必现）；13；7（必） |

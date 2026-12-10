@@ -125,6 +125,7 @@ fn layer_for(id: u32) -> sage_db_types::layer::SemanticLayer {
 
 fn term_record(id: u32, retired: bool) -> TermRecord {
     TermRecord {
+        scope: None,
         key: term_key(id),
         revision: RecordRevision::FIRST,
         retired,

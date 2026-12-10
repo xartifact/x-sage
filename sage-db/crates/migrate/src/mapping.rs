@@ -2257,6 +2257,7 @@ where
         push_blob(&mut blobs, ledger, blob)?;
 
         let record = TermRecord {
+            scope: None,
             key: RecordKey::new(RecordKind::Term, term.target_id),
             revision: RecordRevision::FIRST,
             retired: false,

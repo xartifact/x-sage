@@ -10,7 +10,7 @@ export type { EdgeHit, GraphValidationReport } from "./graph.ts";
 export { activate, search, findPath, isActivationStrategy } from "./query.ts";
 export type { Activation, ActivatedNeighbor, ActivateOptions, ActivationStrategy, PathResult } from "./query.ts";
 
-export { buildVizPayload } from "./viz.ts";
+export { vizFacts, buildVizPayload } from "./viz.ts";
 export type { VizNode, VizEdge, VizPayload } from "./viz.ts";
 
 export {
@@ -56,6 +56,8 @@ export type { ProposalMergeDecision, ProposalMergeFile, ProposalMergePort } from
 export { validateConcepts } from "./validate.ts";
 export type { ConceptValidationReport } from "./validate.ts";
 
+export { matchesScope, configuredScopeMode } from "./scope.ts";
+export type { ScopeMode, ScopeSelection } from "./scope.ts";
 export { handleRequest, wantsText, nativeKnowledgeBases } from "./api.ts";
 export type { ApiMethod, ApiRequest, ApiResponse, NativeTermReader, NativeCatalog, NativeCatalogEntry, NativeSource, NativeViewBasis } from "./api.ts";
 

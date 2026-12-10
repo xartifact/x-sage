@@ -26,7 +26,7 @@ export type NativePreview = {
   proposal: NativeProposal;
   preview: { kind: "concept-markdown"; atom: string | null; body: string | null } |
     { kind: "term-create"; slug: string; atom: string; body: string; layer: number;
-      domains: string[]; triggers: string[]; confidence: string; source: string; reason: string } |
+      domains: string[]; tags?: string[]; scope?: string; triggers: string[]; confidence: string; source: string; reason: string } |
     { kind: "relation-assert"; from: RecordKey; target: RecordKey; targetSlug: string; relation: string; confidence: string };
 };
 
@@ -35,7 +35,7 @@ const termKey = (term: NativeTerm): RecordKey => ({ kind: 1, id: term.termId });
 const termPair = (term: NativeTerm): RevPair => ({ key: termKey(term), revision: term.revision });
 
 export async function readTerm(kb: string, slug: string, token: string): Promise<NativeTerm> {
-  const term = await api(kb, `/concepts/${encodeURIComponent(slug)}/body`, "GET", undefined, token);
+  const term = await api(kb, `/concepts/${encodeURIComponent(slug)}/body?scopeFields=true`, "GET", undefined, token);
   if (term.conceptId !== slug || !/^[a-f\d]{32}$/.test(term.kbUuid) ||
       !/^[1-9]\d*$/.test(term.termId) || !/^[1-9]\d*$/.test(term.revision) ||
       typeof term.atom !== "string" || typeof term.body !== "string") {

@@ -14,7 +14,7 @@ export function domainName(id: string): string {
 export function countDomains(nodes: readonly GraphNode[]) {
   const counts = new Map<string, number>();
   for (const node of nodes) {
-    for (const domain of new Set(node.domain)) {
+    for (const domain of new Set(node.tags ?? node.domain)) {
       if (domain) counts.set(domain, (counts.get(domain) ?? 0) + 1);
     }
   }
@@ -25,6 +25,7 @@ export function countDomains(nodes: readonly GraphNode[]) {
 interface BrowseFilters {
   domain: string;
   query: string;
+  resultIds?: readonly string[] | undefined;
   layers: ReadonlySet<Layer>;
   relations: ReadonlySet<EdgeType>;
   neighborsOf: string | null;
@@ -33,9 +34,14 @@ interface BrowseFilters {
 export function browseGraph(data: GraphData | null, filters: BrowseFilters) {
   const { domain, query, layers, relations, neighborsOf } = filters;
   const needle = query.trim().toLocaleLowerCase();
-  const scoped = (data?.nodes ?? []).filter((node) =>
-    (!domain || node.domain.includes(domain)) &&
-    (!needle || [conceptName(node), node.id, node.atom, ...node.triggers]
+  let candidates = data?.nodes ?? [];
+  if (filters.resultIds) {
+    const nodesById = new Map(candidates.map((node) => [node.id, node]));
+    candidates = filters.resultIds.map((id) => nodesById.get(id)).filter((node): node is GraphNode => !!node);
+  }
+  const scoped = candidates.filter((node) =>
+    (!domain || (node.tags ?? node.domain).includes(domain)) &&
+    (filters.resultIds !== undefined || !needle || [conceptName(node), node.id, node.atom, ...node.triggers]
       .some((text) => text.toLocaleLowerCase().includes(needle))),
   );
   const layerCounts: Record<string, number> = {};

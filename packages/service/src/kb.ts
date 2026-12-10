@@ -17,6 +17,7 @@ export interface KbContext {
   root: string;
   /** Operator-owned registry; clients select IDs, never filesystem paths. */
   registryPath?: string;
+  defaultScopeMode?: import("./scope.ts").ScopeMode | undefined;
 }
 
 export function kb(root: string): KbContext {

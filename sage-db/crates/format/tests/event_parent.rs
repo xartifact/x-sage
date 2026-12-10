@@ -19,7 +19,10 @@ impl SharedLedger for NoBytes {
 }
 #[test]
 fn registry_holes_are_not_registered() {
-    for tag in [24, 36, 52, 71, 87, 102, 117, 134, 155, 174, 188, 207] {
+    assert!(is_registered_field(155), "Term scope must be registered");
+    for tag in [
+        24, 36, 52, 71, 87, 102, 117, 134, 156, 157, 158, 159, 174, 188, 207,
+    ] {
         assert!(!is_registered_field(tag), "unassigned tag {tag} accepted");
     }
     assert!(is_registered_field(99));

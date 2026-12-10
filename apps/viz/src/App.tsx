@@ -27,6 +27,9 @@ import {
 } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
 import { useGraphData } from "./useGraphData";
+import ScopeControls, { scopePaths } from "./ScopeControls";
+import { useScopeSearch } from "./useScopeSearch";
+import { wholeKb, type ScopeSelection } from "./types";
 import ConceptGraph from "./ConceptGraph";
 import FilterControls from "./FilterControls";
 import DetailPanel from "./DetailPanel";
@@ -294,7 +297,12 @@ function Workspace({
   editing: boolean;
   setEditing: (value: boolean) => void;
 }) {
-  const { data, version, loading, error, reload, updated } = useGraphData(kb, readToken);
+  const [scope, setScope] = useState<ScopeSelection>(wholeKb);
+  const { data, version, loading, error, reload, updated } = useGraphData(kb, readToken, scope);
+  const [paths, setPaths] = useState<string[]>([]);
+  useEffect(() => {
+    if (!scope.path && data) setPaths(scopePaths(data.nodes));
+  }, [scope.path, data]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [editId, setEditId] = useState<string | undefined>();
   const [query, setQuery] = useState("");
@@ -343,9 +351,10 @@ function Workspace({
   }, [pane, data]);
 
   const domains = useMemo(() => countDomains(data?.nodes ?? []), [data?.nodes]);
+  const search = useScopeSearch(kb, readToken, scope, query, data, reload);
   const graph = useMemo(() => browseGraph(data, {
-    domain, query, layers, relations: edges, neighborsOf,
-  }), [data, domain, query, layers, edges, neighborsOf]);
+    domain, query, resultIds: search.ids, layers, relations: edges, neighborsOf,
+  }), [data, domain, query, search.ids, layers, edges, neighborsOf]);
   const fallingNodes = useMemo(() => (
     gravityEnabled && graphMode === "3d" && !threeUnavailable && data ? unsupportedGraphNodes(data) : null
   ), [data, gravityEnabled, graphMode, threeUnavailable]);
@@ -354,7 +363,7 @@ function Workspace({
   const domainOptions = domain && !domains.some(({ id }) => id === domain)
     ? [...domains, { id: domain, count: 0 }] : domains;
 
-  const selected = data?.nodes.find((node) => node.id === selectedId) ?? null;
+  const selected = (search.pending || search.error ? [] : data?.nodes)?.find((node) => node.id === selectedId) ?? null;
   const filtered = layers.size !== LAYERS.length || edges.size !== EDGE_TYPES.length;
   const status = error
     ? data ? "同步中断 · 已保留图谱" : "图谱连接失败"
@@ -379,7 +388,7 @@ function Workspace({
   function chooseDomain(id: string) {
     setDomain(id);
     setNeighborsOf(null);
-    if (id && selected && !selected.domain.includes(id)) setSelectedId(null);
+    if (id && selected && !(selected.tags ?? selected.domain).includes(id)) setSelectedId(null);
     setDirectoryMode("list");
     setPane("directory");
   }
@@ -419,9 +428,16 @@ function Workspace({
           </Button>
         </div>
       </div>
+      <ScopeControls selection={scope} effectiveMode={data?.scopeMode} paths={paths} onChange={(next) => {
+        setScope(next);
+        setSelectedId(null);
+        setNeighborsOf(null);
+        setDomain("");
+        setPane("directory");
+      }} />
       {data && (
-        <div className="sage-domain-picker" role="group" aria-label="按领域浏览">
-          <span className="sage-domain-caption">领域</span>
+        <div className="sage-domain-picker" role="group" aria-label="按主题标签浏览">
+          <span className="sage-domain-caption">主题标签</span>
           {[{ id: "", count: data.nodes.length }, ...domainOptions].map(({ id, count }) => (
             <Button
               key={id}
@@ -488,6 +504,7 @@ function Workspace({
                   value={query}
                   onChange={(event) => {
                     setQuery(event.target.value);
+                    setSelectedId(null);
                     setNeighborsOf(null);
                     setDirectoryMode("list");
                   }}
@@ -502,6 +519,7 @@ function Workspace({
                     aria-label="清除搜索"
                     onClick={() => {
                       setQuery("");
+                      setSelectedId(null);
                       setNeighborsOf(null);
                       input.current?.focus();
                     }}
@@ -538,9 +556,13 @@ function Workspace({
                     return next;
                   })}
                 />
+              ) : search.error ? (
+                <p role="alert" className="sage-directory-empty">搜索失败。{search.error} <Button variant="link" onClick={search.retry}>重试搜索</Button></p>
+              ) : search.pending ? (
+                <p role="status" className="sage-directory-empty">正在搜索概念…</p>
               ) : graph.nodes.length === 0 ? (
                 <p className="sage-directory-empty">
-                  {data.nodes.length ? "当前条件下没有匹配的概念。" : "还没有概念。可在维护知识中新增。"}
+                  {scope.path || data.nodes.length ? "当前条件下没有匹配的概念。" : "还没有概念。可在维护知识中新增。"}
                 </p>
               ) : (
                 <ul className="sage-concept-list">
@@ -637,7 +659,7 @@ function Workspace({
               <div className="sage-graph-actions">
                 {fallingNodes && (
                   <span className="sage-graph-help" role="status"
-                    title="支撑来自完整知识库中通往 L0 的已确认关系">
+                    title="支撑来自当前图谱中通往 L0 的已确认关系">
                     {visibleFallingCount} 个概念缺少通往 L0 的支撑
                   </span>
                 )}
@@ -673,8 +695,8 @@ function Workspace({
                 onSelect={select}
                 onEdit={edit}
               >
-                <ConceptBody key={JSON.stringify([selected.id, version])}
-                  kb={kb} slug={selected.id} token={readToken} />
+                <ConceptBody key={JSON.stringify([scope, selected.id, version])}
+                  kb={kb} slug={selected.id} token={readToken} scope={scope.path ? selected.scope : undefined} />
               </DetailPanel>
             ) : (
               <section aria-label="概念详情" className="sage-inspector-empty">

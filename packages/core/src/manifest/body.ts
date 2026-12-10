@@ -60,6 +60,7 @@ export function conceptRevision(frontmatter: ConceptFrontmatter, body: string): 
     atom: frontmatter.atom,
     layer: frontmatter.layer,
     domain: frontmatter.domain,
+    ...(frontmatter.scope === undefined ? {} : { scope: frontmatter.scope }),
     confidence: frontmatter.confidence,
     source: frontmatter.source,
     triggers: frontmatter.triggers,

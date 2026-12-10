@@ -45,10 +45,13 @@ pub const SUBMIT_TERM_CREATE: u16 = 12;
 /// Ordinary Term creation proposal decision.
 pub const REVIEW_TERM_CREATE: u16 = 13;
 const VERSION: u16 = 1;
+const SCOPED_SUBMIT_VERSION: u16 = 2;
 
 /// Authored Term metadata and content as supplied by the proposer.
 #[derive(Debug)]
 pub struct Draft<'a, T = &'a [String]> {
+    /// Reviewed retrieval path, when supplied.
+    pub scope: Option<&'a str>,
     /// New stable slug.
     pub slug: &'a str,
     /// New summary.
@@ -200,6 +203,12 @@ fn encode_payload(
     let triggers = list_count(draft.triggers.len(), typed::MAX_TRIGGERS, "triggers")?;
     // Five length prefixes, two list counts, a u8 layer, two u16 discriminants.
     let mut total = 33usize;
+    if let Some(path) = draft.scope {
+        if !sage_db_types::persist::valid_term_scope(path) {
+            return Err(CreateError::Field("scope"));
+        }
+        total += 4 + path.len();
+    }
     let body_extent = if body_ref.is_some() {
         8 + 32 - 4
     } else {
@@ -275,6 +284,10 @@ fn encode_payload(
             out.extend_from_slice(&relation.confidence.as_u16().to_le_bytes());
         }
     }
+    // An absent scope keeps legacy request and proposal bytes unchanged.
+    if let Some(path) = draft.scope {
+        put_str(&mut out, path)?;
+    }
     Ok(out)
 }
 
@@ -329,6 +342,7 @@ impl<'a> Cursor<'a> {
 
 fn decode<'a>(
     bytes: &'a [u8],
+    version: u16,
     ledger: &mut dyn SharedLedger,
 ) -> Result<Draft<'a, Vec<String>>, CreateError> {
     ledger.checkpoint().map_err(CommandError::from)?;
@@ -368,6 +382,17 @@ fn decode<'a>(
         source,
         declared_author: cursor.text()?,
         reason: cursor.text()?,
+        scope: match version {
+            VERSION => None,
+            SCOPED_SUBMIT_VERSION => {
+                let path = cursor.text()?;
+                if !sage_db_types::persist::valid_term_scope(path) {
+                    return Err(CreateError::StoredPayload);
+                }
+                Some(path)
+            }
+            _ => return Err(CreateError::StoredPayload),
+        },
     };
     if !cursor.0.is_empty() {
         return Err(CreateError::StoredPayload);
@@ -399,13 +424,13 @@ pub fn decode_stored<'a>(
         return Err(CreateError::StoredPayload);
     };
     if op.kind != SUBMIT_TERM_CREATE
-        || op.version != VERSION
+        || !matches!(op.version, VERSION | SCOPED_SUBMIT_VERSION)
         || !frame.read_set.is_empty()
         || frame.expected_version.is_some()
     {
         return Err(CreateError::StoredPayload);
     }
-    let draft = decode(op.payload, ledger)?;
+    let draft = decode(op.payload, op.version, ledger)?;
     if draft.declared_author != record.declared_author {
         return Err(CreateError::StoredPayload);
     }
@@ -603,8 +628,13 @@ pub fn submit(
         return Err(CreateError::Field("read_set"));
     }
     let payload = encode(&draft, ledger)?;
+    let version = if draft.scope.is_some() {
+        SCOPED_SUBMIT_VERSION
+    } else {
+        VERSION
+    };
     let (frame, digest) =
-        frame_and_digest(SUBMIT_TERM_CREATE, VERSION, &payload, read_set, ledger)?;
+        frame_and_digest(SUBMIT_TERM_CREATE, version, &payload, read_set, ledger)?;
     if let Some(retry) = retry_outcome(store, principal, meta.request_id, digest)? {
         return Ok(retry);
     }
@@ -826,6 +856,10 @@ pub fn review(
     })?;
     let body = admitted_bytes(draft.body.as_bytes(), ledger)?;
     let term = TermRecord {
+        scope: draft
+            .scope
+            .map(|s| admitted_string(s, ledger))
+            .transpose()?,
         key: subject,
         revision: RecordRevision::FIRST,
         retired: false,

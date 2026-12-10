@@ -178,6 +178,10 @@ export default function OperationResult({ value }: { value: unknown }) {
         })}
       </section>
     );
+  if ((result.status === "approved" || result.status === "rejected") && typeof result.id === "string")
+    return <Notice>提案 <strong className="font-mono">{result.id}</strong> {result.status === "approved" ? "已合并" : "已拒绝"}。</Notice>;
+  if (typeof result.id === "string" && /^prp_[1-9]\d*$/.test(result.id))
+    return <Notice>新增提案已提交，等待审阅。 <strong className="font-mono">{result.id}</strong></Notice>;
   if (typeof result.id === "string")
     return (
       <div className="space-y-2">

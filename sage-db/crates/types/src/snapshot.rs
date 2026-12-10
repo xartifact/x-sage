@@ -471,6 +471,7 @@ mod tests {
     #[test]
     fn a_record_ref_reports_its_own_family_and_key() {
         let term = TermRecord {
+            scope: None,
             key: RecordKey::term(9),
             revision: RecordRevision::FIRST,
             retired: false,

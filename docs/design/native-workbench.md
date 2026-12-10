@@ -29,3 +29,5 @@ This slice wires text and relation proposals. See
 [native auxiliary work](native-workbench-auxiliary.md) for Frontier entries and
 session checkpoints. New concepts use the TermCreate proposal and review
 flow described in [kernel operations](kernel-operations.md).
+
+A native TermCreate draft may specify a scope and ordered topic tags. Reviewers see the proposed path and labels before approval. Approval publishes those values on the reserved Term. The legacy `domains` spelling accepts the same ordered tags.

@@ -578,7 +578,7 @@ pub fn decode_error_class(error: DecodeError) -> FormatError {
         }
         DecodeError::FieldFlags { .. } => FormatError::Corrupt(CorruptReason::HeaderFlags),
         DecodeError::EventFlags { .. } => FormatError::Corrupt(CorruptReason::HeaderFlags),
-        DecodeError::NotUtf8 | DecodeError::NulInString => {
+        DecodeError::InvalidTermScope | DecodeError::NotUtf8 | DecodeError::NulInString => {
             FormatError::Corrupt(CorruptReason::InvalidString)
         }
         DecodeError::InvalidCheckpointLocation => {
@@ -663,6 +663,7 @@ pub fn encode_internal(error: crate::wire::EncodeError) -> InternalReason {
         | EncodeError::WrongRevision { .. }
         | EncodeError::ForbiddenField { .. }
         | EncodeError::ActorOriginMismatch { .. }
+        | EncodeError::InvalidTermScope
         | EncodeError::InvalidCheckpointLocation => InternalReason::EncodeDecodeDivergence,
     }
 }
@@ -703,6 +704,7 @@ mod tests {
 
     fn term() -> TermRecord {
         TermRecord {
+            scope: None,
             key: RecordKey::term(1),
             revision: RecordRevision::FIRST,
             retired: false,

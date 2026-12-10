@@ -123,6 +123,7 @@ impl Strategy {
 }
 
 struct Options<'a> {
+    scope: Option<&'a str>,
     format: Format,
     kb: Option<&'a str>,
     strategy: Option<Strategy>,
@@ -155,7 +156,7 @@ fn parse_depth(value: &str, publication: bool) -> Result<u64, Failure> {
         })
 }
 
-fn options<'a>(head: &'a Head<'_>) -> Result<Options<'a>, Failure> {
+fn options<'a>(head: &'a Head<'_>, scope: Option<&'a str>) -> Result<Options<'a>, Failure> {
     let query = parts(head).1;
     let strategy = match parameter(query, "strategy") {
         None => None,
@@ -175,6 +176,7 @@ fn options<'a>(head: &'a Head<'_>) -> Result<Options<'a>, Failure> {
         Some(value) => parse_depth(value, publication(head))?,
     };
     Ok(Options {
+        scope,
         format: format(head),
         kb: parameter(query, "kb"),
         strategy,
@@ -212,10 +214,50 @@ pub(crate) fn active_slug<F: FileSystem>(
     slug: &str,
     ledger: &mut AttemptLedger<'_>,
 ) -> Result<Option<(RecordKey, ViewBasis)>, Failure> {
-    match resolve_term_slug(store, grants, slug, ledger).map_err(catalog_error)? {
-        SlugResolution::Found { term, basis } if !term.retired => Ok(Some((term.key, basis))),
+    active_slug_at(store, grants, slug, None, ledger)
+}
+
+fn active_slug_at<F: FileSystem>(
+    store: &Store<F>,
+    grants: &Grants<'_>,
+    slug: &str,
+    scope: Option<&str>,
+    ledger: &mut AttemptLedger<'_>,
+) -> Result<Option<(RecordKey, ViewBasis)>, Failure> {
+    if scope.is_some_and(|value| !sage_db_types::persist::valid_term_scope(value)) {
+        return Err(Failure::bad("invalid scope"));
+    }
+    let resolved = resolve_term_slug(store, grants, slug, ledger).map_err(catalog_error)?;
+    resolved_origin(resolved, scope)
+}
+
+fn resolved_origin(
+    resolved: SlugResolution<'_>,
+    scope: Option<&str>,
+) -> Result<Option<(RecordKey, ViewBasis)>, Failure> {
+    match resolved {
+        SlugResolution::Found { term, basis } if !term.retired => {
+            if scope.is_some() && term.scope.as_deref() != scope {
+                return Err(Failure::new(
+                    "404 Not Found",
+                    ErrorCode::InvalidArgument,
+                    "SCOPE_MISMATCH",
+                ));
+            }
+            Ok(Some((term.key, basis)))
+        }
         SlugResolution::Absent { .. } | SlugResolution::Found { .. } => Ok(None),
     }
+}
+
+fn direct_scope<'a>(query: &str, buf: &'a mut [u8]) -> Result<Option<&'a str>, Failure> {
+    let selection = crate::scope_index::Scope::parse(query, buf)?;
+    if parameter(query, "scopeMode").is_some() {
+        return Err(Failure::bad(
+            "scopeMode is unsupported for direct term reads",
+        ));
+    }
+    Ok(selection.map(|selection| selection.scope))
 }
 
 fn hex_digit(byte: u8) -> Option<u8> {
@@ -239,14 +281,16 @@ pub(crate) fn serve<'a, F: FileSystem>(
     grants
         .authorize(store.kb_uuid(), Capability::Read, ledger)
         .map_err(crate::runtime::auth_error)?;
-    let options = options(head)?;
+    let mut scope_buf = [0; crate::scope_index::PATH_BYTES];
+    let scope = direct_scope(parts(head).1, &mut scope_buf)?;
+    let options = options(head, scope)?;
     let mut slug_buffer = [0u8; 64];
     let raw_slug = parts(head)
         .0
         .strip_prefix("/api/concepts/")
         .ok_or_else(Failure::internal)?;
     let slug = decode_component(raw_slug, &mut slug_buffer, false)?;
-    let Some((key, basis)) = active_slug(store, grants, slug, ledger)? else {
+    let Some((key, basis)) = active_slug_at(store, grants, slug, scope, ledger)? else {
         missing(socket, slug, wants_text(head));
         return Ok(());
     };
@@ -446,22 +490,24 @@ fn serve_publication<'a, F: FileSystem>(
 pub(crate) fn serve_term_text<F: FileSystem>(
     store: &mut Store<F>,
     grants: &Grants<'_>,
-    slug: &str,
+    request: &sage_db_protocol::generated::ReadTermTextRequest,
     head: &Head<'_>,
     socket: &TcpStream,
     control: &Deadline,
     ledger: &mut AttemptLedger<'_>,
 ) -> Result<(), Failure> {
+    let slug = &request.slug;
     let mode = head.route;
     let raw = head.accept == Some(b"application/octet-stream");
     if slug.is_empty() || slug.len() > sage_db_store::typed::MAX_SLUG_BYTES as usize {
         return Err(Failure::bad("invalid term slug length"));
     }
-    let (key, basis) = active_slug(store, grants, slug, ledger)?.ok_or(Failure::new(
-        "404 Not Found",
-        ErrorCode::InvalidArgument,
-        "Term text not found",
-    ))?;
+    let (key, basis) = active_slug_at(store, grants, slug, request.scope.as_deref(), ledger)?
+        .ok_or(Failure::new(
+            "404 Not Found",
+            ErrorCode::InvalidArgument,
+            "Term text not found",
+        ))?;
     let TermRead::Found { record, body } =
         read_term(store, grants, key, http::MAX_BODY as u64, ledger).map_err(term_error)?
     else {
@@ -497,6 +543,8 @@ pub(crate) fn serve_term_text<F: FileSystem>(
         slug: &'a str,
         atom: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         body: Option<&'a str>,
     }
     let reply = Reply {
@@ -512,6 +560,7 @@ pub(crate) fn serve_term_text<F: FileSystem>(
         revision: Decimal(term.revision.get()),
         slug: &term.slug,
         atom: &term.atom,
+        scope: term.scope.as_deref(),
         body: (!raw).then_some(body),
     };
     let raw_body = raw.then_some(body.as_bytes());
@@ -714,7 +763,9 @@ pub(crate) fn serve_body<F: FileSystem>(
     let mut slug_buffer = [0; 64];
     let slug = decode_component(raw_slug, &mut slug_buffer, false)?;
     let format = format(head);
-    let Some((key, served)) = active_slug(store, grants, slug, ledger)? else {
+    let mut scope_buf = [0; crate::scope_index::PATH_BYTES];
+    let scope = direct_scope(parts(head).1, &mut scope_buf)?;
+    let Some((key, served)) = active_slug_at(store, grants, slug, scope, ledger)? else {
         missing(socket, slug, format != Format::Json);
         return Ok(());
     };
@@ -762,6 +813,8 @@ pub(crate) fn serve_body<F: FileSystem>(
     #[serde(rename_all = "camelCase")]
     struct Body<'a> {
         concept_id: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        scope: Option<&'a str>,
         kb_uuid: Decimal<sage_db_types::identity::KbUuid>,
         term_id: Decimal<u128>,
         revision: Decimal<u64>,
@@ -773,6 +826,7 @@ pub(crate) fn serve_body<F: FileSystem>(
     }
     let result = Body {
         concept_id: &term.slug,
+        scope,
         kb_uuid: Decimal(basis.kb_uuid),
         term_id: Decimal(term.key.id()),
         revision: Decimal(term.revision.get()),
@@ -1057,6 +1111,35 @@ pub(crate) fn reserve<T>(slots: usize, ledger: &mut dyn SharedLedger) -> Result<
     Ok(v)
 }
 
+/// Admit capacity only as matching rows arrive. A narrow or empty scope should
+/// never pay the allocation ceiling of a full catalog or graph.
+pub(crate) fn push_row<T>(
+    rows: &mut Vec<T>,
+    value: T,
+    ceiling: usize,
+    overflow: &'static str,
+    ledger: &mut dyn SharedLedger,
+) -> Result<(), Failure> {
+    if rows.len() == ceiling {
+        return Err(limit(overflow));
+    }
+    if rows.len() == rows.capacity() {
+        let extra = rows.capacity().max(1).min(ceiling - rows.len());
+        let bytes = extra
+            .checked_mul(size_of::<T>())
+            .ok_or_else(Failure::internal)?;
+        ledger
+            .try_charge(bytes as u64)
+            .map_err(|e| Failure::refused(Refusal::Budget(e)))?;
+        rows.try_reserve_exact(extra)
+            .map_err(|_| Failure::internal())?;
+        if rows.capacity() != rows.len() + extra {
+            return Err(Failure::internal());
+        }
+    }
+    push(rows, value, ledger)
+}
+
 pub(crate) fn push<T>(
     v: &mut Vec<T>,
     value: T,
@@ -1183,8 +1266,85 @@ impl<'a> Projection<'a> {
         if projection.nodes.len() != terms || rows.len() != assertions {
             return Err(Failure::internal());
         }
+        projection.finish(rows, ledger)
+    }
+
+    /// Build the induced projection from selected term IDs and their CSR adjacency.
+    /// Only assertions with both endpoints in the selection need their after-image.
+    pub(crate) fn scoped(
+        graph: &sage_db_types::BaseGraph,
+        mut lookup: impl FnMut(
+            RecordKey,
+            &mut dyn SharedLedger,
+        ) -> Result<sage_db_types::snapshot::RecordRef<'a>, Failure>,
+        keys: impl Iterator<Item = RecordKey>,
+        ledger: &mut dyn SharedLedger,
+    ) -> Result<Self, Failure> {
+        let mut ids = Vec::new();
+        let mut nodes = Vec::new();
+        for key in keys {
+            let sage_db_types::snapshot::RecordRef::Term(term) = lookup(key, ledger)? else {
+                return Err(Failure::internal());
+            };
+            let id = TermId::new(u32::try_from(key.id()).map_err(|_| Failure::internal())?);
+            push_row(
+                &mut ids,
+                id,
+                MAX_TERMS,
+                "visualisation exceeds its node ceiling",
+                ledger,
+            )?;
+            push_row(
+                &mut nodes,
+                Vertex {
+                    term,
+                    requires: Vec::new(),
+                    direct_count: 0,
+                    outgoing: 0..0,
+                },
+                MAX_TERMS,
+                "visualisation exceeds its node ceiling",
+                ledger,
+            )?;
+        }
+        ids.sort_unstable();
+        let mut rows = Vec::new();
+        for id in &ids {
+            for edge in graph.assertions_from(*id) {
+                step(ledger)?;
+                if ids.binary_search(&edge.target).is_err() {
+                    continue;
+                }
+                let key =
+                    RecordKey::new(sage_db_types::persist::RecordKind::Assertion, edge.id.get());
+                let sage_db_types::snapshot::RecordRef::Assertion(row) = lookup(key, ledger)?
+                else {
+                    return Err(Failure::internal());
+                };
+                push_row(
+                    &mut rows,
+                    row,
+                    MAX_ASSERTIONS,
+                    "visualisation exceeds its edge ceiling",
+                    ledger,
+                )?;
+            }
+        }
+        Self {
+            nodes,
+            edges: reserve(rows.len(), ledger)?,
+            kb_slug: None,
+        }
+        .finish(rows, ledger)
+    }
+
+    fn finish(
+        mut self,
+        rows: Vec<&'a AssertionRecordFull>,
+        ledger: &mut dyn SharedLedger,
+    ) -> Result<Self, Failure> {
         sort(
-            &mut projection.nodes,
+            &mut self.nodes,
             |a, b| {
                 a.term
                     .layer
@@ -1201,10 +1361,10 @@ impl<'a> Projection<'a> {
             ledger,
         )?;
         for record in rows {
-            let from = projection.index(record.from, ledger)?;
-            let target = projection.index(record.target, ledger)?;
+            let from = self.index(record.from, ledger)?;
+            let target = self.index(record.target, ledger)?;
             push(
-                &mut projection.edges,
+                &mut self.edges,
                 Link {
                     record,
                     from,
@@ -1214,7 +1374,7 @@ impl<'a> Projection<'a> {
             )?;
         }
         sort(
-            &mut projection.edges,
+            &mut self.edges,
             |a, b| {
                 (a.from, a.record.declaration_order, a.record.key.id())
                     < (b.from, b.record.declaration_order, b.record.key.id())
@@ -1222,10 +1382,10 @@ impl<'a> Projection<'a> {
             ledger,
         )?;
         let mut consumed = 0;
-        for (index, node) in projection.nodes.iter_mut().enumerate() {
+        for (index, node) in self.nodes.iter_mut().enumerate() {
             step(ledger)?;
             let start = consumed;
-            while projection
+            while self
                 .edges
                 .get(consumed)
                 .is_some_and(|edge| edge.from == index)
@@ -1235,7 +1395,7 @@ impl<'a> Projection<'a> {
             }
             node.outgoing = start..consumed;
         }
-        Ok(projection)
+        Ok(self)
     }
 
     pub(crate) fn outgoing(&self, from: usize) -> &[Link<'a>] {
@@ -1540,6 +1700,7 @@ impl<'a> Projection<'a> {
             document,
         } = presentation;
         Ok(Activation {
+            scope: options.scope.and(term.scope.as_deref()),
             concept: &term.slug,
             strategy: options.strategy.map(Strategy::name),
             depth: options.depth,
@@ -1657,6 +1818,8 @@ struct Presentation<'a, 'b> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Activation<'a, 'b> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<&'a str>,
     concept: &'a str,
     strategy: Option<&'static str>,
     depth: u64,
@@ -1705,6 +1868,9 @@ pub(crate) struct Node<'a> {
     pub(crate) atom: &'a str,
     layer: u8,
     domain: &'a [String],
+    tags: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<&'a str>,
     confidence: &'static str,
     file_path: FilePath<'a>,
 }
@@ -1716,6 +1882,8 @@ impl<'a> From<&'a TermRecord> for Node<'a> {
             atom: &term.atom,
             layer: term.layer.get(),
             domain: &term.domains,
+            tags: &term.domains,
+            scope: term.scope.as_deref(),
             confidence: term.confidence.as_str(),
             file_path: FilePath(term),
         }
@@ -1893,6 +2061,7 @@ mod tests {
 
     fn term() -> TermRecord {
         TermRecord {
+            scope: None,
             key: RecordKey::term(1),
             revision: RecordRevision::FIRST,
             retired: false,
@@ -1961,6 +2130,7 @@ mod tests {
     fn publication_activation_value_omits_body_and_document() {
         let term = term();
         let value = Activation {
+            scope: None,
             concept: &term.slug,
             strategy: Some("exploration"),
             depth: 2,
@@ -2045,11 +2215,100 @@ mod tests {
 
     fn options(strategy: Option<Strategy>) -> Options<'static> {
         Options {
+            scope: None,
             format: Format::Text,
             kb: None,
             strategy,
             depth: 1,
         }
+    }
+
+    #[test]
+    fn direct_scope_checks_the_resolved_origin_and_keeps_cross_scope_prerequisites() {
+        let mut chain = Chain::depends_on(1, 2);
+        chain.terms[0].scope = Some("science".into());
+        chain.terms[1].scope = Some("science.physics".into());
+        let basis = ViewBasis {
+            kb_uuid: KbUuid::from_bytes([7; 16]),
+            version: KbVersion::new(17),
+            manifest_sha256: [19; 32],
+        };
+        let resolve = |index, scope| {
+            super::resolved_origin(
+                super::SlugResolution::Found {
+                    term: &chain.terms[index],
+                    basis,
+                },
+                scope,
+            )
+        };
+        for (index, query) in [(0, "science.physics"), (1, "science"), (2, "science")] {
+            assert_eq!(
+                resolve(index, Some(query)).err().unwrap().message(),
+                "SCOPE_MISMATCH"
+            );
+        }
+        assert_eq!(
+            resolve(0, Some("science")).ok().unwrap(),
+            Some((chain.terms[0].key, basis))
+        );
+        assert_eq!(
+            resolve(2, None).ok().unwrap(),
+            Some((chain.terms[2].key, basis))
+        );
+        assert_eq!(
+            super::resolved_origin(super::SlugResolution::Absent { basis }, Some("science"))
+                .ok()
+                .unwrap(),
+            None
+        );
+
+        let mut buf = [0; crate::scope_index::PATH_BYTES];
+        for query in [
+            "scope=",
+            "scope=a&scope=b",
+            "scope=science&scopeMode=subtree",
+            "scopeMode=exact",
+            "scope=..",
+        ] {
+            assert!(super::direct_scope(query, &mut buf).is_err(), "{query}");
+        }
+        assert_eq!(
+            super::direct_scope("scope=science%2Ephysics", &mut buf).ok(),
+            Some(Some("science.physics"))
+        );
+
+        let view = chain.view();
+        let mut projection = Projection::fixture(&chain.terms, &chain.assertions);
+        let mut work = AttemptLedger::open(32 << 20, 1_000_000, &RunToCompletion).unwrap();
+        let mut options = options(Some(Strategy::Generation));
+        options.scope = Some("science");
+        let visited = activity_traversal(
+            &mut projection,
+            &view,
+            0,
+            &options,
+            &Deadline::new(),
+            &mut work,
+        )
+        .ok()
+        .unwrap();
+        let reply = projection
+            .response(
+                0,
+                &visited,
+                super::Presentation {
+                    molecule: None,
+                    markdown: None,
+                    document: None,
+                },
+                &options,
+                &mut work,
+            )
+            .ok()
+            .unwrap();
+        assert_eq!(reply.scope, Some("science"));
+        assert_eq!(reply.requires, ["c000-01", "c000-02"]);
     }
 
     /// A strategy activation stays inside its allowance on a large quiet publication.

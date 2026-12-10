@@ -91,7 +91,7 @@ test("Bun preserves the deployed concept-create contract and sends only the dedi
         return rpcJson({ error: { code: "ERROR_CODE_CONCEPT_SLUG_EXISTS" } }, 409);
       }
       expect(data.envelope.readSet).toEqual([{ key: agent.key, revision: "6" }]);
-      expect(data.payload?.directConceptCreate).toEqual({
+      expect<unknown>(data.payload?.directConceptCreate).toEqual({
         term: {
           slug: "audit-create", atom: concept.frontmatter.atom, body: concept.body + "\n",
           layer: 1, domains: ["delivery"], confidence: 2, source: 0, triggers: ["audit"],

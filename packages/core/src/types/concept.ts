@@ -49,7 +49,10 @@ export const EdgeSchema = z.object({
   confidence: ConfidenceSchema.default("confirmed"),
 });
 
-export const ConceptFrontmatterSchema = z.object({
+export const ScopePathSchema = z.string().min(1).max(200).regex(/^[a-z0-9-]+(?:\.[a-z0-9-]+){0,7}$/);
+
+const frontmatter = z.object({
+  scope: ScopePathSchema.optional(),
   id: z.string().min(1),
   atom: z.string().min(1).max(200),
   layer: z.union([
@@ -67,6 +70,16 @@ export const ConceptFrontmatterSchema = z.object({
   // already drifted from the edge list, so the edges are now the only source.
   edges: z.array(EdgeSchema).default([]),
 });
+
+// Preserve the legacy representation internally so existing revision digests stay stable.
+export const ConceptFrontmatterSchema = z.preprocess((value, ctx) => {
+  if (!value || typeof value !== "object" || !("tags" in value)) return value;
+  if ("domain" in value && JSON.stringify(value.domain) !== JSON.stringify(value.tags)) {
+    ctx.addIssue({ code: "custom", message: "Conflicting tags and domain" });
+    return z.NEVER;
+  }
+  return { ...value, domain: value.tags };
+}, frontmatter);
 
 export type EdgeType = z.infer<typeof EdgeTypeSchema>;
 export type Confidence = z.infer<typeof ConfidenceSchema>;

@@ -5,6 +5,7 @@ export const KnowledgeBaseSchema = z.object({
   name: z.string().min(1),
   description: z.string().default(""),
   path: z.string().min(1),
+  defaultScopeMode: z.enum(["exact", "subtree"]).optional(),
   domains: z.array(z.string()).default([]),
   created: z.string(),
 });

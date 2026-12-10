@@ -1,13 +1,19 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { ConceptFrontmatterSchema, ConceptIdSchema, GraphSchema, ManifestRowSchema } from "@x-sage/core/types";
+import { ConceptFrontmatterSchema, ConceptIdSchema, ScopePathSchema, GraphNodeSchema, SourceSchema, GraphEdgeSchema, GraphSchema, ManifestRowSchema } from "@x-sage/core/types";
 
-import type { ReviewProposalRequest, SubmitProposalRequest, RevPair, CommitCommandRequest, HandshakeRequest, ReadGraphSnapshotRequest, ReadProposalFilesRequest, ReadTermTextRequest, ReadTermTextResponse } from "../../../packages/protocol/src/generated.ts";
+import type { ReviewProposalRequest, SubmitProposalRequest, RevPair, DirectConceptCreate, TermCreate, CommitCommandRequest, HandshakeRequest, ReadGraphSnapshotRequest, ReadProposalFilesRequest, ReadTermTextRequest, ReadTermTextResponse } from "../../../packages/protocol/src/generated.ts";
 import { normalizeBody, MAX_BODY_CHARS, conceptRevision, formatConceptFile, parseConceptFile } from "@x-sage/core/manifest";
 import { parseAtomProposal, parseBodyProposal, parseEdgeProposal } from "@x-sage/core/proposals";
-import { LAYERS, type NativeTermReader, type ProposalLists, type ProposalMergeFile } from "@x-sage/service";
+import { matchesScope, vizFacts, LAYERS, type NativeTermReader, type ProposalLists, type ProposalMergeFile } from "@x-sage/service";
 
 import { ApiError } from "../../../packages/service/src/http.ts";
 import { nativeSlug, publicationActivation, publicationEdges, publicationGraph, record, unavailable } from "./native-publication.ts";
+
+// The JSON ingress accepts absent repeated fields. Older peers require the
+// original direct-create spelling (domains only).
+type DirectCreateRequest = Pick<CommitCommandRequest, "envelope"> & {
+  payload: { directConceptCreate: Omit<DirectConceptCreate, "term"> & { term: Omit<TermCreate, "tags"> } };
+};
 
 const SERVICE_PATH = "/sage.v1.SageCommandService/";
 const MAX_RESPONSE_BYTES = 128 * 1024;
@@ -79,6 +85,7 @@ function checkResult(data: unknown, kbUuid: string, slug: string): ReadTermTextR
     key: { kind: TERM_KIND, id: key.id },
     revision: row.revision,
     slug,
+    ...(row.scope === undefined ? {} : { scope: ScopePathSchema.parse(row.scope) }),
     atom: row.atom,
     body: row.body,
   };
@@ -337,7 +344,7 @@ export function connectNativeTermReader(options: {
   async function exchange(
     method: string,
     payload: ReadTermTextRequest | ReadGraphSnapshotRequest | ReadProposalFilesRequest |
-      CommitCommandRequest | SubmitProposalRequest | ReviewProposalRequest | HandshakeRequest,
+      DirectCreateRequest | SubmitProposalRequest | ReviewProposalRequest | HandshakeRequest,
     token: string,
     signal = AbortSignal.timeout(5000),
     directBody?: string,
@@ -380,6 +387,7 @@ export function connectNativeTermReader(options: {
     method: "ReadTermText" | "ReadTermDocument" | "ReadTermActivation" | "ReadGraphSnapshot" | "ReadProposalFiles",
     slug?: string,
     signal?: AbortSignal,
+    scope?: string,
   ) {
     const payload: ReadTermTextRequest | ReadGraphSnapshotRequest | ReadProposalFilesRequest = {
       envelope: {
@@ -390,10 +398,13 @@ export function connectNativeTermReader(options: {
         readSet: [],
       },
       ...(slug === undefined ? {} : { slug }),
+      ...(scope === undefined ? {} : { scope }),
     };
     const response = await exchange(method, payload, options.token, signal);
     const { data } = response;
-    const code = record(record(data)?.error)?.code;
+    const error = record(record(data)?.error);
+    const code = error?.code;
+    if (scope && response.status === 404 && error?.message === "SCOPE_MISMATCH") throw new ApiError(404, "SCOPE_MISMATCH");
     if (response.status === 404 && code === "ERROR_CODE_INVALID_ARGUMENT") {
       return null;
     }
@@ -404,9 +415,8 @@ export function connectNativeTermReader(options: {
     return { data };
   }
 
-  async function readPublication(path: string, query: URLSearchParams, signal: AbortSignal, slug?: string) {
+  async function readJson(path: string, query: URLSearchParams, signal: AbortSignal) {
     const url = new URL(path, target);
-    query.set("publication", "true");
     query.set("kb", options.kbSlug);
     url.search = query.toString();
     const response = await fetch(url, {
@@ -424,13 +434,22 @@ export function connectNativeTermReader(options: {
     const bytes = await response.arrayBuffer();
     if (bytes.byteLength !== Number(length)) throw unavailable();
     const row = record(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
-    if (response.status === 404 && slug !== undefined && row?.error === `Concept not found: ${slug}`) {
+    const message = record(row?.error)?.message ?? row?.error;
+    if (response.status === 503 && message === "INDEX_NOT_READY") throw new ApiError(503, "INDEX_NOT_READY");
+    if (response.status === 404 && message === "SCOPE_MISMATCH") throw new ApiError(404, "SCOPE_MISMATCH");
+    if (response.status === 429) throw new ApiError(503, "Database read exceeded its resource budget");
+    return { status: response.status, row };
+  }
+
+  async function readPublication(path: string, query: URLSearchParams, signal: AbortSignal, slug?: string) {
+    query.set("publication", "true");
+    const { status, row } = await readJson(path, query, signal);
+    if (status === 404 && slug !== undefined && row?.error === `Concept not found: ${slug}`) {
       // The legacy 404 has no basis. Check the peer's read scope before reporting absence.
       if (!await readViewBasis(signal)) throw unavailable();
       return null;
     }
-    if (response.status === 429) throw new ApiError(503, "Database read exceeded its resource budget");
-    if (response.status !== 200 || !row || !Object.hasOwn(row, "value")) throw unavailable();
+    if (status !== 200 || !row || !Object.hasOwn(row, "value")) throw unavailable();
     return { basis: checkBasis(row.basis, options.kbUuid), value: row.value };
   }
 
@@ -448,6 +467,7 @@ export function connectNativeTermReader(options: {
         atom: term?.atom,
         layer: term?.layer,
         domain: term?.domains,
+        ...(term?.scope === undefined ? {} : { scope: term.scope }),
         confidence: term?.confidence,
         source: term?.source,
         triggers: term?.triggers,
@@ -472,6 +492,7 @@ export function connectNativeTermReader(options: {
         atom: term.atom,
         layer: term.layer,
         domain: term.domain,
+        ...(term.scope === undefined ? {} : { scope: term.scope }),
         confidence: term.confidence,
         filePath: paths[i],
       })),
@@ -530,11 +551,12 @@ export function connectNativeTermReader(options: {
     return checkBasis(row.basis, options.kbUuid);
   }
 
-  async function readDocument(slug: string, signal?: AbortSignal) {
-    const response = await read("ReadTermDocument", slug, signal);
+  async function readDocument(slug: string, signal?: AbortSignal, scope?: string) {
+    const response = await read("ReadTermDocument", slug, signal, scope);
     if (response === null) return null;
     const row = record(response.data);
     const text = checkResult(row?.text, options.kbUuid, slug);
+    if (scope !== undefined && text.scope !== scope) throw unavailable();
     if (!Array.isArray(row?.assertions)) throw unavailable();
     const edges = row.assertions.map((value: unknown) => {
       const assertion = record(value);
@@ -557,6 +579,7 @@ export function connectNativeTermReader(options: {
       atom: text.atom,
       layer: row.layer,
       domain: row.domains,
+      ...(text.scope === undefined ? {} : { scope: text.scope }),
       confidence: row.confidence,
       source: row.source,
       triggers: row.triggers,
@@ -571,14 +594,14 @@ export function connectNativeTermReader(options: {
     return { basis, ...proposalQueue(row) };
   }
 
-  function proposalEnvelope(basis: Basis, readSet: RevPair[]) {
+  function proposalEnvelope(basis: Basis | undefined, readSet: RevPair[]) {
     return {
       protocolVersion: 1, kbUuid: options.kbUuid, requestId: randomUUID(), deadlineMs: 4500,
-      readSet, expectVersion: basis.version,
+      readSet, ...(basis && { expectVersion: basis.version }),
     };
   }
 
-  async function submit(request: SubmitProposalRequest, filename: string, token: string, rawBody?: string): Promise<string> {
+  async function submit(request: SubmitProposalRequest, filename: string | undefined, token: string, rawBody?: string): Promise<string> {
     const method = rawBody === undefined ? "SubmitProposal" : "SubmitLargeBodyProposal";
     const result = await exchange(method, request, token, undefined, rawBody).catch(() => undefined);
     if (!result || result.status >= 500) throw new ApiError(503, "Database unavailable");
@@ -595,7 +618,7 @@ export function connectNativeTermReader(options: {
     if (!result.ok || affected.length !== 1 || key?.kind !== PROPOSAL_KIND || !positiveDecimal(key.id)) {
       throw new ApiError(503, "Database unavailable");
     }
-    return filename;
+    return filename ?? `prp_${key.id}`;
   }
 
   async function proposalDocument(slug: string) {
@@ -606,10 +629,52 @@ export function connectNativeTermReader(options: {
     return current;
   }
 
+  async function termProposal(id: string, signal: AbortSignal) {
+    const { status, row } = await readJson(`/api/knowledge/proposals/${id}`, new URLSearchParams({ preview: "true" }), signal);
+    if (status === 404) throw new ApiError(404, "Proposal not found");
+    const proposal = record(row?.proposal);
+    const preview = record(row?.preview);
+    if (status !== 200 || !row || row.kbUuid !== options.kbUuid || !proposal || proposal.id !== id || !preview ||
+        !positiveDecimal(proposal.revision) || typeof proposal.status !== "string" ||
+        typeof row.payloadSha256 !== "string" || !/^[a-f0-9]{64}$/.test(row.payloadSha256)) throw unavailable();
+    if (proposal.kind !== "term-create") throw new ApiError(404, "Term proposal not found");
+    if (preview.kind !== proposal.kind || typeof preview.slug !== "string" || !nativeSlug.safeParse(preview.slug).success) throw unavailable();
+    return { row, revision: proposal.revision, status: proposal.status, slug: preview.slug };
+  }
+
   const connection: NativeTermReader = {
+    async readTermProposal(id) {
+      return (await termProposal(id, AbortSignal.timeout(5000))).row;
+    },
+    async listTermProposals() {
+      const signal = AbortSignal.timeout(5000);
+      const { status, row } = await readJson("/api/knowledge/proposals", new URLSearchParams(), signal);
+      if (status !== 200 || !Array.isArray(row?.proposals) || row.proposals.length > 512) throw unavailable();
+      const terms = [];
+      for (const item of row.proposals) {
+        const proposal = record(item);
+        if (!proposal || typeof proposal.kind !== "string") throw unavailable();
+        if (proposal.kind !== "term-create") continue;
+        if (typeof proposal.id !== "string" || !/^prp_[1-9]\d{0,38}$/.test(proposal.id)) throw unavailable();
+        // Pending native queue subjects are reserved record IDs. The committed draft supplies the slug.
+        const detail = await termProposal(proposal.id, signal);
+        terms.push({ file: proposal.id, conceptId: detail.slug, status: detail.status });
+      }
+      return terms;
+    },
     kbSlug: options.kbSlug,
     ...(proposeToken === undefined ? {} : {
       submitProposal: {
+        async termCreate(meta, body, reason) {
+          return submit({
+            envelope: proposalEnvelope(undefined, []),
+            payload: { termCreate: {
+              slug: meta.id, atom: meta.atom, body, layer: meta.layer, domains: meta.domain, tags: meta.domain,
+              confidence: CONFIDENCE[meta.confidence], source: TERM_SOURCE[meta.source], triggers: meta.triggers,
+              ...(meta.scope === undefined ? {} : { scope: meta.scope }), reason, declaredAuthor: "",
+            } },
+          }, undefined, proposeToken);
+        },
         async edge(input) {
           const from = proposalId(input.from);
           const target = proposalId(input.target);
@@ -682,6 +747,28 @@ export function connectNativeTermReader(options: {
       },
     } satisfies Pick<NativeTermReader, "submitProposal">),
     ...(reviewToken === undefined ? {} : {
+      async reviewTermProposal(id, input) {
+        const signal = AbortSignal.timeout(5000);
+        const detail = await termProposal(id, signal);
+        if (detail.status !== "pending" || detail.revision !== input.revision || detail.row.payloadSha256 !== input.payloadSha256) {
+          throw new ApiError(409, "Proposal changed; refresh its preview");
+        }
+        const proposal = { kind: PROPOSAL_KIND, id: id.slice(4) };
+        const request: ReviewProposalRequest = {
+          envelope: proposalEnvelope(undefined, [{ key: proposal, revision: input.revision }]),
+          payload: { termCreate: { proposal, decision: input.decision === "approve" ? 1 : 2, note: input.note } },
+        };
+        const result = await exchange("ReviewProposal", request, reviewToken, signal);
+        if (result.status === 409) throw new ApiError(409, "Proposal changed; refresh its preview");
+        if (result.status === 400 || result.status === 422) throw new ApiError(400, "Review refused by database");
+        const outcome = record(record(result.data)?.outcome);
+        const committed = record(outcome?.committed ?? outcome?.alreadyCommitted);
+        const affected = record(committed?.recorded)?.affected;
+        if (!result.ok || !Array.isArray(affected) || !affected.some(value => {
+          const key = record(record(value)?.key);
+          return key?.kind === PROPOSAL_KIND && key.id === proposal.id;
+        })) throw unavailable();
+      },
       proposalMerge: {
         async list() { return (await readProposalSnapshot(AbortSignal.timeout(5000))).lists; },
         async decide({ directory, file }) {
@@ -744,7 +831,7 @@ export function connectNativeTermReader(options: {
           return { kind: "unknown" };
         },
       },
-    } satisfies Pick<NativeTermReader, "proposalMerge">),
+    } satisfies Pick<NativeTermReader, "proposalMerge" | "reviewTermProposal">),
     async readGraphSnapshot(includeBodies) {
       const signal = AbortSignal.timeout(5000);
       const { basis, ...snapshot } = await readGraph(signal);
@@ -765,10 +852,51 @@ export function connectNativeTermReader(options: {
       }
       return { ...snapshot, basis, bodies };
     },
+    async searchScope(keyword, selection) {
+      const query = new URLSearchParams({ q: keyword, ...selection, format: "json" });
+      const publication = await readPublication("/api/search", query, AbortSignal.timeout(5000));
+      const row = record(publication?.value);
+      if (!publication || row?.keyword !== keyword || row.scope !== selection.scope ||
+          row.scopeMode !== selection.scopeMode) throw unavailable();
+      const results = ManifestRowSchema.array().parse(row.results);
+      if (results.some(hit => !matchesScope(hit.scope, selection))) throw unavailable();
+      return { results, basis: publication.basis };
+    },
+    async readScopeViz(selection, includeBodies = false) {
+      const query = new URLSearchParams({ ...selection, format: "json" });
+      if (!includeBodies) query.set("view", "topology");
+      const publication = await readPublication("/api/viz", query, AbortSignal.timeout(5000));
+      const value = record(publication?.value);
+      if (!publication || value?.scope !== selection.scope || value.scopeMode !== selection.scopeMode ||
+          !Array.isArray(value.nodes) || !Array.isArray(value.edges)) throw unavailable();
+      const nodes = value.nodes.map(raw => {
+        const node = GraphNodeSchema.parse(raw);
+        if (!matchesScope(node.scope, selection) || (includeBodies && typeof raw.molecule !== "string")) throw unavailable();
+        return { ...node, ...(includeBodies ? { molecule: raw.molecule as string } : {}), tags: node.domain, source: SourceSchema.parse(raw.source),
+          triggers: ManifestRowSchema.shape.triggers.parse(raw.triggers) };
+      });
+      const ids = new Set(nodes.map(node => node.id));
+      if (ids.size !== nodes.length) throw unavailable();
+      const assertions = value.edges.flatMap(raw => {
+        const edge = GraphEdgeSchema.parse(raw);
+        if (!ids.has(edge.from) || !ids.has(edge.target) || typeof raw.mirrored !== "boolean") throw unavailable();
+        return raw.mirrored ? [] : [edge];
+      });
+      return { basis: publication.basis, payload: { nodes, ...vizFacts(nodes, assertions) } };
+    },
     async readSemanticGraph() {
       const publication = await readPublication("/api/graph", new URLSearchParams({ semantic: "true" }), AbortSignal.timeout(5000));
       if (!publication) throw unavailable();
       return publicationGraph(publication.value);
+    },
+    async readScopeGraph(selection, semantic) {
+      const publication = await readPublication("/api/graph", new URLSearchParams({ semantic: String(semantic), ...selection }), AbortSignal.timeout(5000));
+      if (!publication) throw unavailable();
+      const value = record(publication.value);
+      if (value?.scope !== selection.scope || value.scopeMode !== selection.scopeMode) throw unavailable();
+      const graph = publicationGraph(publication.value, semantic);
+      if (graph.nodes.some(node => !matchesScope(node.scope, selection))) throw unavailable();
+      return graph;
     },
     async readEdges(slug, edgeOptions) {
       const query = new URLSearchParams({ dir: edgeOptions.direction, derived: String(edgeOptions.derived) });
@@ -779,7 +907,8 @@ export function connectNativeTermReader(options: {
     async readCanonicalActivation(slug, activationOptions) {
       const signal = AbortSignal.timeout(5000);
       const query = new URLSearchParams();
-      const { strategy, depth } = activationOptions;
+      const { strategy, depth, scope } = activationOptions;
+      if (scope !== undefined) query.set("scope", scope);
       if (strategy !== undefined) query.set("strategy", strategy);
       if (depth !== undefined) {
         if (!Number.isSafeInteger(depth) || depth < 1) throw new ApiError(400, `Invalid depth: ${depth}`);
@@ -788,11 +917,12 @@ export function connectNativeTermReader(options: {
       const publication = await readPublication(conceptPath(slug), query, signal, slug);
       if (publication === null) return null;
       const { facts, frontmatter } = publicationActivation(publication.value, slug, activationOptions);
-      const response = await read("ReadTermActivation", slug, signal);
+      if (scope !== undefined && (record(publication.value)?.scope !== scope || facts.node.scope !== scope)) throw unavailable();
+      const response = await read("ReadTermActivation", slug, signal, scope);
       if (response === null) throw unavailable();
       const row = record(response.data);
       const doc = checkResult(row?.text, options.kbUuid, slug);
-      if (!sameBasis(doc.basis, publication.basis) || doc.atom !== facts.node.atom) throw unavailable();
+      if (!sameBasis(doc.basis, publication.basis) || doc.atom !== facts.node.atom || doc.scope !== facts.node.scope) throw unavailable();
       const { filePath } = facts.node;
       const molecule = doc.body.trim();
       let raw: string | undefined;
@@ -807,6 +937,13 @@ export function connectNativeTermReader(options: {
       }
       raw ??= formatConceptFile({ frontmatter, molecule, filePath });
       return { ...facts, raw, molecule };
+    },
+    async readScopedTermText(slug, scope) {
+      const response = await read("ReadTermText", slug, undefined, scope);
+      if (response === null) return null;
+      const term = checkResult(response.data, options.kbUuid, slug);
+      if (term.scope !== scope) throw unavailable();
+      return term.body;
     },
     async readTermText(slug) {
       const response = await read("ReadTermText", slug);
@@ -826,8 +963,8 @@ export function connectNativeTermReader(options: {
         },
       };
     },
-    async readTermDocument(slug) {
-      const document = await readDocument(slug);
+    async readTermDocument(slug, scope) {
+      const document = await readDocument(slug, undefined, scope);
       return document === null ? null : { body: document.body, frontmatter: document.frontmatter };
     },
   };
@@ -846,7 +983,7 @@ export function connectNativeTermReader(options: {
       );
       const requestId = randomUUID();
       const rawBody = Buffer.byteLength(body) > MAX_INLINE_BODY_BYTES ? body : undefined;
-      const request: CommitCommandRequest = {
+      const request: DirectCreateRequest = {
         envelope: {
           protocolVersion: 1,
           kbUuid: options.kbUuid,
@@ -857,6 +994,7 @@ export function connectNativeTermReader(options: {
         },
         payload: {
           directConceptCreate: {
+            ...(concept.scope === undefined ? {} : { scope: concept.scope }),
             term: {
               slug: concept.id,
               atom: concept.atom,

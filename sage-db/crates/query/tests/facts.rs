@@ -877,6 +877,7 @@ fn term_record(
     layer: sage_db_types::layer::SemanticLayer,
 ) -> sage_db_types::persist::TermRecord {
     sage_db_types::persist::TermRecord {
+        scope: None,
         key: RecordKey::term(id),
         revision: RecordRevision::FIRST,
         retired: false,

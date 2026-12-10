@@ -21,7 +21,7 @@ use serde::{Serialize, Serializer, ser::SerializeSeq};
 
 use crate::activation::{
     Format, JSON, MARKDOWN, MAX_TERMS, TEXT, comma_list, decode_component, file_order, format,
-    limit, parameter, parts, push, render_error, reserve, source_label, step, try_sort,
+    parameter, parts, render_error, source_label, step, try_sort,
 };
 use crate::http::{self, Deadline, Failure, Head, Route};
 
@@ -38,6 +38,7 @@ const MANIFEST_HEADER: &str = concat!(
 
 pub(crate) fn serve<F: FileSystem>(
     store: &Store<F>,
+    index: &mut crate::scope_index::ScopeIndex,
     grants: &Grants<'_>,
     head: &Head<'_>,
     stream: &TcpStream,
@@ -47,12 +48,12 @@ pub(crate) fn serve<F: FileSystem>(
     grants
         .authorize(store.kb_uuid(), Capability::Read, ledger)
         .map_err(crate::runtime::auth_error)?;
-    if let ImportReadiness::Incomplete { .. } = store
+    let ImportReadiness::Ready { basis } = store
         .import_readiness(ledger)
         .map_err(|error| crate::runtime::kernel_error(error.into()))?
-    {
+    else {
         return Err(crate::runtime::kernel_error(CommandError::ImportInProgress));
-    }
+    };
     let (_, query) = parts(head);
     let mut kb_buf = [0; 64];
     let requested = parameter(query, "kb")
@@ -73,43 +74,70 @@ pub(crate) fn serve<F: FileSystem>(
         .map(|text| Needle::new(text, &mut lower_buf, &mut fallback, ledger))
         .transpose()?;
     let rebuild = matches!(head.route, Route::ManifestRebuild);
-    let mut rows = reserve(if rebuild { 0 } else { MAX_TERMS }, ledger)?;
+    let mut rows = Vec::new();
     let mut kb_slug = None;
     let mut scratch = [0; MAX_LOWER_BYTES];
-    store
-        .scan_current_records(ledger, |record, work| {
-            match record {
-                FoldedRecord::KbMetadata(meta) => kb_slug = Some(meta.slug.as_str()),
-                FoldedRecord::Term(term) if !term.retired && !rebuild => {
-                    let score = match &needle {
-                        Some(needle) => rank(term, needle, &mut scratch, work)?,
-                        None => 1,
-                    };
-                    if score != 0 {
-                        if rows.len() == MAX_TERMS {
-                            return Err(limit("catalog result exceeds its row ceiling"));
-                        }
-                        push(&mut rows, Match { term, score }, work)?;
+    let mut scope_buf = [0; crate::scope_index::PATH_BYTES];
+    let scope = if keyword.is_some() {
+        crate::scope_index::Scope::parse(query, &mut scope_buf)?
+    } else {
+        None
+    };
+    let mut rank_term = |term, work: &mut dyn SharedLedger| -> Result<(), Failure> {
+        let score = match &needle {
+            Some(needle) => rank(term, needle, &mut scratch, work)?,
+            None => 1,
+        };
+        if score != 0 {
+            crate::activation::push_row(
+                &mut rows,
+                Match { term, score },
+                MAX_TERMS,
+                "catalog result exceeds its row ceiling",
+                work,
+            )?;
+        }
+        Ok(())
+    };
+    if let Some(scope) = scope {
+        crate::scope_index::check_kb(store, requested, basis, ledger)?;
+        index.prepare(store, basis, ledger)?;
+        for key in index.keys(scope) {
+            let FoldedRecord::Term(term) = crate::scope_index::record(store, basis, key, ledger)?
+            else {
+                return Err(Failure::internal());
+            };
+            rank_term(term, ledger)?;
+        }
+    } else {
+        store
+            .scan_current_records(ledger, |record, work| {
+                match record {
+                    FoldedRecord::KbMetadata(meta) => kb_slug = Some(meta.slug.as_str()),
+                    FoldedRecord::Term(term) if !term.retired && !rebuild => {
+                        rank_term(term, work)?;
                     }
+                    _ => {}
                 }
-                _ => {}
-            }
-            Ok(())
-        })
-        .map_err(|error| match error {
-            RecordScanError::Visitor(failure) => failure,
-            RecordScanError::Read(RecordReadError::Refused(refusal)) => Failure::refused(refusal),
-            RecordScanError::Incomplete(_) => {
-                Failure::unavailable("no complete readable publication")
-            }
-            RecordScanError::Read(_) => Failure::internal(),
-        })?;
-    if requested.is_some_and(|slug| Some(slug) != kb_slug) {
-        return Err(Failure::new(
-            "404 Not Found",
-            ErrorCode::InvalidArgument,
-            "Unknown knowledge base",
-        ));
+                Ok(())
+            })
+            .map_err(|error| match error {
+                RecordScanError::Visitor(failure) => failure,
+                RecordScanError::Read(RecordReadError::Refused(refusal)) => {
+                    Failure::refused(refusal)
+                }
+                RecordScanError::Incomplete(_) => {
+                    Failure::unavailable("no complete readable publication")
+                }
+                RecordScanError::Read(_) => Failure::internal(),
+            })?;
+        if requested.is_some_and(|slug| Some(slug) != kb_slug) {
+            return Err(Failure::new(
+                "404 Not Found",
+                ErrorCode::InvalidArgument,
+                "Unknown knowledge base",
+            ));
+        }
     }
     if rebuild {
         return Err(Failure::new(
@@ -138,14 +166,22 @@ pub(crate) fn serve<F: FileSystem>(
                 search_text(out, keyword, &rows)
             });
         }
+        let value = SearchOutput {
+            keyword,
+            scope,
+            results: SearchRows {
+                rows: &rows,
+                scoped: scope.is_some(),
+            },
+        };
+        if scope.is_some() && crate::activation::publication(head) {
+            return crate::activation::respond_publication(stream, basis, &value, deadline, ledger);
+        }
+        if scope.is_some() {
+            return http::respond_batch(stream, &value, deadline, ledger);
+        }
         return respond(stream, deadline, ledger, JSON, |out| {
-            serde_json::to_writer(
-                &mut *out,
-                &SearchOutput {
-                    keyword,
-                    results: SearchRows(&rows),
-                },
-            )?;
+            serde_json::to_writer(&mut *out, &value)?;
             out.write_all(b"\n")
         });
     }
@@ -201,11 +237,16 @@ fn before(a: &Match<'_>, b: &Match<'_>, ledger: &mut dyn SharedLedger) -> Result
 
 #[derive(Serialize)]
 struct SearchOutput<'a> {
+    #[serde(flatten)]
+    scope: Option<crate::scope_index::Scope<'a>>,
     keyword: &'a str,
     results: SearchRows<'a>,
 }
 
-struct SearchRows<'a>(&'a [Match<'a>]);
+struct SearchRows<'a> {
+    rows: &'a [Match<'a>],
+    scoped: bool,
+}
 
 impl Serialize for SearchRows<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
@@ -215,18 +256,28 @@ impl Serialize for SearchRows<'_> {
             atom: &'a str,
             layer: u8,
             domain: &'a [String],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            scope: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            tags: Option<&'a [String]>,
             confidence: &'static str,
             source: &'static str,
             triggers: &'a [String],
         }
-        let mut list = serializer.serialize_seq(Some(self.0.len()))?;
-        for hit in self.0 {
+        let mut list = serializer.serialize_seq(Some(self.rows.len()))?;
+        for hit in self.rows {
             let term = hit.term;
             list.serialize_element(&Row {
                 id: &term.slug,
                 atom: &term.atom,
                 layer: term.layer.get(),
                 domain: &term.domains,
+                scope: if self.scoped {
+                    term.scope.as_deref()
+                } else {
+                    None
+                },
+                tags: self.scoped.then_some(term.domains.as_slice()),
                 confidence: term.confidence.as_str(),
                 source: source_label(term.source),
                 triggers: &term.triggers,
@@ -480,6 +531,94 @@ mod tests {
                 "{value}"
             );
         }
+    }
+
+    #[test]
+    fn scoped_candidates_use_manifest_ranks_and_legacy_tie_order() {
+        let mut chain = crate::test_fixture::Chain::depends_on(1, 6);
+        let cases = [
+            ("needle", "", "", "0.md"),
+            ("exact-trigger", "", "Needle", "1.md"),
+            ("atom-z", "a NEEDLE here", "", "z.md"),
+            ("atom-a", "needle", "", "a.md"),
+            ("needle-id", "", "", "b.md"),
+            ("partial-trigger", "", "needles", "a.md"),
+            ("irrelevant", "", "", "none.md"),
+        ];
+        for (term, (slug, atom, trigger, file)) in chain.terms.iter_mut().zip(cases) {
+            term.scope = Some(format!("science.{slug}"));
+            term.domains = vec!["b".into(), "a".into()];
+            term.slug = slug.into();
+            term.atom = atom.into();
+            term.triggers = vec![trigger.into()];
+            term.legacy_source_path = Some(file.into());
+        }
+        let mut work = ledger();
+        let mut query = [0; MAX_LOWER_BYTES];
+        let mut table = [0; MAX_LOWER_BYTES];
+        let needle = Needle::new("needle", &mut query, &mut table, &mut work)
+            .ok()
+            .unwrap();
+        let mut rows = Vec::new();
+        for term in chain.terms.iter().rev() {
+            let score = rank(term, &needle, &mut [0; MAX_LOWER_BYTES], &mut work)
+                .ok()
+                .unwrap();
+            if score > 0 {
+                rows.push(Match { term, score });
+            }
+        }
+        try_sort(&mut rows, before, &mut work).ok().unwrap();
+        let json = serde_json::to_value(SearchRows {
+            rows: &rows,
+            scoped: false,
+        })
+        .unwrap();
+        let ids: Vec<_> = json
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "needle",
+                "exact-trigger",
+                "atom-a",
+                "atom-z",
+                "partial-trigger",
+                "needle-id"
+            ]
+        );
+        let mut buf = [0; crate::scope_index::PATH_BYTES];
+        let scope = crate::scope_index::Scope::parse("scope=science&scopeMode=subtree", &mut buf)
+            .ok()
+            .unwrap();
+        let value = |scope: Option<crate::scope_index::Scope<'_>>| {
+            serde_json::to_value(SearchOutput {
+                keyword: "needle",
+                scope,
+                results: SearchRows {
+                    rows: &rows,
+                    scoped: scope.is_some(),
+                },
+            })
+            .unwrap()
+        };
+        let scoped = value(scope);
+        assert_eq!(scoped["scope"], "science");
+        assert_eq!(scoped["scopeMode"], "subtree");
+        for (i, hit) in scoped["results"].as_array().unwrap().iter().enumerate() {
+            assert_eq!(hit["scope"], format!("science.{}", ids[i]));
+            assert_eq!(hit["tags"], json[i]["domain"]);
+            assert_eq!(hit["id"], json[i]["id"]);
+            assert!(json[i].get("tags").is_none() && json[i].get("scope").is_none());
+        }
+        assert_eq!(
+            value(None),
+            serde_json::json!({"keyword":"needle","results":json})
+        );
     }
 
     #[test]

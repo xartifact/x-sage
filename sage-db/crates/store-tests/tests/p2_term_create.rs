@@ -95,6 +95,7 @@ fn submit_draft(
         &grants(capability),
         meta(request),
         Draft {
+            scope: None,
             slug,
             atom: "Summary",
             body: "# Body\n",
@@ -388,6 +389,7 @@ fn direct(
         meta(request),
         DirectCreate {
             draft: Draft {
+                scope: Some("science.physics"),
                 slug,
                 atom: "Summary",
                 body: "# Body\n",
@@ -486,6 +488,7 @@ fn direct_creation_publishes_term_assertions_marks_and_one_reopenable_result() {
         panic!("committed Term");
     };
     assert_eq!(term.slug, "audit-create");
+    assert_eq!(term.scope.as_deref(), Some("science.physics"));
     assert_eq!(term.common.recorded_by.as_deref(), Some("submitter"));
     let term_key = term.key;
     let body_ref = term.body_ref;
@@ -874,6 +877,7 @@ fn private_direct_create_uses_generated_ingress_and_an_explicit_dedicated_grant(
                 "readSet": [{{"key": {{"kind": 1, "id": "1"}}, "revision": "1"}}]
             }},
             "payload": {{"directConceptCreate": {{
+                "scope": "delivery.audit",
                 "term": {{
                     "slug": "{slug}", "atom": "Verify direct write", "body": "# Audit\n",
                     "layer": 1, "domains": ["delivery"], "confidence": 2, "source": 0,
@@ -928,6 +932,15 @@ fn private_direct_create_uses_generated_ingress_and_an_explicit_dedicated_grant(
             })
         ))),
     ));
+    assert!(matches!(
+        send(
+            &mut store,
+            payload("invalid-scope", 2, "audit-create").replace("delivery.audit", "delivery."),
+            writer_token
+        ),
+        Err(CommandRefusal::DirectConcept(CreateError::Field("scope")))
+    ));
+    assert_eq!(store.head(), Some(2));
     let committed = send(
         &mut store,
         payload("create", 2, "audit-create"),
@@ -938,6 +951,16 @@ fn private_direct_create_uses_generated_ingress_and_an_explicit_dedicated_grant(
     assert!(matches!(
         committed.outcome,
         HandleOutcome::Committed { version: 3, .. }
+    ));
+    assert!(matches!(
+        send(
+            &mut store,
+            payload("create", 2, "audit-create").replace("delivery.audit", "delivery.other"),
+            writer_token
+        ),
+        Err(CommandRefusal::DirectConcept(CreateError::Command(
+            CommandError::IdempotencyMismatch
+        )))
     ));
     let _response = assemble_write(
         &mut store,
@@ -975,7 +998,7 @@ fn private_direct_create_uses_generated_ingress_and_an_explicit_dedicated_grant(
     assert!(matches!(
         send(
             &mut store,
-            payload("duplicate", 2, "audit-create"),
+            payload("duplicate", 2, "audit-create").replace("delivery.audit", "science"),
             writer_token
         ),
         Err(CommandRefusal::DirectConcept(CreateError::SlugExists)),
@@ -990,4 +1013,139 @@ fn private_direct_create_uses_generated_ingress_and_an_explicit_dedicated_grant(
         ))),
     ));
     assert_eq!(store.head(), Some(3));
+}
+
+#[test]
+fn reviewed_scope_and_ordered_tags_survive_submit_retry_preview_and_reopen() {
+    use sage_db_protocol::{ingress, validation::ValidationLimits};
+    use sage_db_server::{
+        commands::{self, CommandContext, CommandRefusal, ExecutionMeta},
+        credentials::{CredentialBinding, CredentialVerifier, TokenHash, VerifierLimits},
+    };
+    let (fs, mut store) = store();
+    let token = b"isolated-proposal-author-token";
+    let bindings = [CredentialBinding::active(
+        TokenHash::from_sha256(sage_db_format::digest::raw_sha256(token)),
+        "submitter",
+        kb(),
+        CapabilitySet::of(&[Capability::Propose]),
+    )];
+    let verifier =
+        CredentialVerifier::new(&bindings, VerifierLimits::default(), &mut ledger()).unwrap();
+    let wire = |labels: &str, scope: &str| {
+        format!(
+            r##"{{"envelope":{{"protocolVersion":1,"kbUuid":"{}","requestId":"submit"}},
+        "payload":{{"termCreate":{{"slug":"model","atom":"Model","body":"# Model",
+        "layer":1,"source":1,"confidence":2,"triggers":["model"],"reason":"Reason",
+        "scope":"{scope}",{labels}}}}}}}"##,
+            kb()
+        )
+    };
+    let limits = ingress::IngressLimits::new(8192, 8192);
+    for labels in [
+        r#""tags":[],"domains":["a"]"#,
+        r#""tags":["a"],"domains":[]"#,
+    ] {
+        assert!(
+            ingress::decode_submit_proposal_request(
+                wire(labels, "science").as_bytes(),
+                limits,
+                &mut ledger()
+            )
+            .is_err()
+        );
+    }
+    let send = |store: &mut Store<ObservingFs>, labels, scope| {
+        let bytes = wire(labels, scope);
+        let mut work = ledger();
+        let decoded =
+            ingress::decode_submit_proposal_request(bytes.as_bytes(), limits, &mut work).unwrap();
+        let request = decoded.dto();
+        let RequestMeta {
+            tx_id, created_at, ..
+        } = meta("submit");
+        commands::submit(
+            &mut CommandContext {
+                store,
+                verifier: &verifier,
+                bearer: token,
+                execution: ExecutionMeta { tx_id, created_at },
+                limits: Limits::V1,
+                validation: ValidationLimits::DEFAULT,
+                max_existing_body_len: 8192,
+            },
+            request.envelope.as_ref().unwrap(),
+            request.payload.as_ref().unwrap(),
+            &mut work,
+        )
+    };
+    let path = "science.physics";
+    assert!(matches!(
+        send(&mut store, r#""tags":["z","a"],"domains":["a","z"]"#, path),
+        Err(CommandRefusal::Invalid(_))
+    ));
+    assert!(matches!(
+        send(&mut store, r#""tags":["z","a"]"#, path)
+            .unwrap()
+            .outcome,
+        HandleOutcome::Committed { version: 2, .. }
+    ));
+    for labels in [
+        r#""domains":["z","a"]"#,
+        r#""tags":["z","a"],"domains":["z","a"]"#,
+    ] {
+        assert!(matches!(
+            send(&mut store, labels, path).unwrap().outcome,
+            HandleOutcome::AlreadyCommitted { version: 2, .. }
+        ));
+    }
+    for (labels, scope) in [
+        (r#""tags":["a","z"]"#, path),
+        (r#""tags":["z","a"]"#, "science"),
+    ] {
+        assert!(matches!(
+            send(&mut store, labels, scope),
+            Err(CommandRefusal::TermCreate(CreateError::Command(
+                CommandError::IdempotencyMismatch
+            )))
+        ));
+    }
+    assert!(term_missing(&store, 1));
+    let payload_ref = proposal(&store, 1).payload_ref;
+    let blob = store
+        .read_committed_blob(payload_ref, typed::MAX_FRAME_BYTES, &mut ledger())
+        .unwrap();
+    let draft = sage_db_kernel::term_create::decode_stored(
+        proposal(&store, 1),
+        blob.as_bytes(),
+        &mut ledger(),
+    )
+    .unwrap();
+    assert_eq!(
+        (draft.scope, draft.domains),
+        (Some(path), vec!["z".to_owned(), "a".to_owned()])
+    );
+    decide(
+        &mut store,
+        Capability::Review,
+        "approve",
+        1,
+        DECISION_APPROVE,
+    )
+    .unwrap();
+    drop(store);
+    let Opened::Ready(store) =
+        open_existing(fs, Path::new(ROOT), Some(kb()), &Limits::V1, &mut ledger()).unwrap()
+    else {
+        panic!("durable reopen")
+    };
+    let RecordLookup::Found {
+        record: FoldedRecord::Term(term),
+        ..
+    } = store.record(RecordKey::term(1), &mut ledger()).unwrap()
+    else {
+        panic!("approved Term")
+    };
+    assert_eq!(term.scope.as_deref(), Some(path));
+    assert_eq!(term.domains, ["z", "a"]);
 }

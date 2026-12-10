@@ -176,6 +176,14 @@ LOAD-NEXT: [risk]
 2. **`REQUIRES` 含派生的间接前置。** 想只看作者手写的直接依赖，看 `EDGES` 里的 `depends-on`。
 3. **邻居只有 atom，没有正文。** 要深入哪个就再 `activate` 它一次。
 
+## 按范围查找和打开（US-587 候选契约）
+
+在支持范围检索的服务上，先选 KB，再选定位路径。主题标签可以有多个，按作者给定顺序保存。标签、知识来源和路径各自独立，不能由标签推断概念位置或可见权限。
+
+例如在 `science` 搜索“模型”，exact 只查该位置，subtree 还查 `science.physics` 等后代。两者都排除 `science-fiction` 和未定位条目。指定路径而省略模式时采用该库设置，未配置时采用 subtree。需要在全库推理时可省略路径和模式。
+
+拿到命中后，使用该条目返回的实际路径打开。若 B 位于 `science.physics`，应使用 `activate b --scope science.physics` 或 `concept body b --scope science.physics`。父路径直读会触发 `SCOPE_MISMATCH`。若旧服务忽略范围、缺少实际定位或返回另一范围，应报告该次读取未验证。起点匹配后仍须遵循 REQUIRES 中的跨范围前置。只把已发布记录作为检索依据；创建提案提交后须等待审批应用。
+
 ## 查边与路径
 
 ```bash
@@ -216,6 +224,8 @@ x-sage path risk value                            # 两个概念怎么连上的
 | `generation` | instantiates → depends-on → enables |
 
 ## 写：贡献回知识库
+
+原生工作台创建 Term 提案时可提交 `scope` 与有序主题标签 `tags`；旧字段 `domains` 表示同一组标签，同时填写时值和顺序须完全一致。审阅预览中的定位与标签在批准后写入新概念。
 
 写操作需要 `--token`（服务端启用写保护时）。**不要直接改概念文件**，走提案：
 

@@ -83,6 +83,7 @@ fn term_body(id: u32) -> Vec<u8> {
 
 fn term_record(id: u32) -> TermRecord {
     TermRecord {
+        scope: None,
         key: RecordKey::term(id),
         revision: RecordRevision::FIRST,
         retired: false,

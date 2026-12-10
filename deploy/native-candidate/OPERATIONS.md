@@ -158,6 +158,17 @@ one listed database is not ready. Neither is fixed by re-running the release.
    native data. Do not point an older Rust binary at a chain that contains
    fields it cannot decode.
 
+**Term scope (major 0, tag 155).** Upgrade all Rust readers and writers before
+enabling scoped submissions or direct writes. Verify a pre-write backup by
+restoring it to an isolated root and recording its CURRENT version and digest.
+A pending scoped creation uses operation 12 version 2 and requires the upgraded
+reviewer. The first approved scoped proposal, scoped direct create or scope
+assignment writes tag 155. Older readers refuse that chain with `UnknownField`
+for tag 155, including after later revisions or retirement. Keep the upgraded
+reader for forward recovery. If rollback is required, fence writes, preserve
+the advanced root and its receipts, and restore the verified pre-write backup
+to a separate root. Reconcile later commits before switching traffic.
+
 Capture and compare with the helper using **stopped writers** and paths on
 the selected host. Store the receipt separately from both authority roots.
 

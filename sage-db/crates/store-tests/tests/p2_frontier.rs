@@ -140,6 +140,7 @@ fn prepared(outcome: FormatOutcome<OwnedEvent>) -> OwnedEvent {
 
 fn term_record(id: u32, retired: bool) -> TermRecord {
     TermRecord {
+        scope: None,
         key: RecordKey::term(id),
         revision: if retired {
             RecordRevision::new(2).unwrap()

@@ -20,6 +20,7 @@ length followed by exactly those UTF-8 bytes. No text is trimmed or normalized.
 | 10 | 1 | SubmitRelationAssert | from RecordKey (Term), target RecordKey (Term), relation u16, confidence u16, declaration_order u32, declared_author str, reason str |
 | 11 | 1 | ReviewRelationAssert | proposal RecordKey (Proposal), decision u16 (0 approve, 1 reject), note str |
 | 12 | 1 | SubmitTermCreate | slug str, atom str, body str, layer u8, confidence u16, source u16, domains list of str, triggers list of str, declared_author str, reason str |
+| 12 | 2 | SubmitTermCreate with scope | Version 1 payload followed by one required scope str |
 | 13 | 1 | ReviewTermCreate | proposal RecordKey (Proposal), decision u16 (0 approve, 1 reject), note str |
 | 15 | 1 | ReplaceFrontierDocument | expected KB metadata revision u64 LE, raw SHA-256 of the exact replacement document (32 bytes) |
 
@@ -42,6 +43,7 @@ Neither command uses a whole-KB expected version. The new P2 namespace is separa
 from ProposalKind values and stored event tags.
 
 For op 12, each list is a u32 count followed by strings in authored order.
+Unscoped submissions use version 1, including submissions using the ordered `tags` alias for `domains`. Supplying both names requires identical values in the same order. Version 2 binds the validated scope to the stored preview, request identity and approved Term.
 The submission read set is empty. The author does not supply a Term key.
 A durable submission advances both allocation marks and records one pending
 proposal whose subject is the reserved Term. A novel approval checks that the

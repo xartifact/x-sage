@@ -3,6 +3,7 @@ import { readdir, stat } from "node:fs/promises";
 import type { Dirent } from "node:fs";
 import { basename, join } from "node:path";
 import type { Graph, GraphNode, ManifestRow, Source } from "@x-sage/core";
+import { ApiError } from "./http.ts";
 import type { KbContext } from "./kb.ts";
 import { buildVizPayload, vizFacts, type VizEdge, type VizPayload } from "./viz.ts";
 
@@ -16,6 +17,7 @@ import { buildVizPayload, vizFacts, type VizEdge, type VizPayload } from "./viz.
  * body.
  */
 export interface VizTopologyNode extends GraphNode {
+  tags?: string[];
   source: Source;
   triggers: string[];
 }
@@ -34,7 +36,7 @@ export interface PublicationBasis {
 }
 
 /** Topology from graph metadata plus manifest rows, with no body lookup. */
-export function vizTopologyFromGraph(graph: Graph, rows: readonly ManifestRow[]): VizTopologyPayload {
+export function vizTopologyFromGraph(graph: Graph, rows: readonly ManifestRow[], tags = false): VizTopologyPayload {
   const metadata = new Map(rows.map((row) => [row.id, row]));
   const nodes = graph.nodes.map((node) => {
     const term = metadata.get(node.id);
@@ -44,6 +46,8 @@ export function vizTopologyFromGraph(graph: Graph, rows: readonly ManifestRow[])
       atom: node.atom,
       layer: node.layer,
       domain: node.domain,
+      ...(tags ? { tags: node.domain } : {}),
+      ...(!tags || node.scope === undefined ? {} : { scope: node.scope }),
       confidence: node.confidence,
       source: term.source,
       triggers: term.triggers,
@@ -54,13 +58,15 @@ export function vizTopologyFromGraph(graph: Graph, rows: readonly ManifestRow[])
 }
 
 /** Topology from an already-built visualiser payload, dropping the prose. */
-export function vizTopologyFromViz(payload: VizPayload): VizTopologyPayload {
+export function vizTopologyFromViz(payload: VizPayload, tags = false): VizTopologyPayload {
   return {
     nodes: payload.nodes.map((node) => ({
       id: node.id,
       atom: node.atom,
       layer: node.layer,
       domain: node.domain,
+      ...(tags ? { tags: node.domain } : {}),
+      ...(!tags || node.scope === undefined ? {} : { scope: node.scope }),
       confidence: node.confidence,
       source: node.source,
       triggers: node.triggers,
@@ -108,7 +114,7 @@ export function publicationKey(basis: PublicationBasis): string {
 /** Either a `304` decision or the representation to build. */
 export type FixtureTopology =
   | { notModified: true; etag: string }
-  | { notModified: false; etag: string; payload: VizTopologyPayload };
+  | { notModified: false; etag: string; publication: string; payload: VizTopologyPayload };
 
 /**
  * Topology for a Markdown KB, decided by its source files.
@@ -134,10 +140,14 @@ export async function readFixtureTopology(
   ctx: KbContext,
   representation: string,
   ifNoneMatch: string | undefined,
+  tags = false,
 ): Promise<FixtureTopology> {
-  const etag = topologyEtag(basename(ctx.root), representation, await conceptTreeFingerprint(ctx));
+  const publication = await conceptTreeFingerprint(ctx);
+  const etag = topologyEtag(basename(ctx.root), representation, publication);
   if (ifNoneMatchSatisfies(ifNoneMatch, etag)) return { notModified: true, etag };
-  return { notModified: false, etag, payload: vizTopologyFromViz(await buildVizPayload(ctx)) };
+  const payload = vizTopologyFromViz(await buildVizPayload(ctx, tags), tags);
+  if (tags && publication !== await conceptTreeFingerprint(ctx)) throw new ApiError(503, "Knowledge base changed during topology read");
+  return { notModified: false, etag, publication, payload };
 }
 
 /**

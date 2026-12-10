@@ -80,8 +80,18 @@ function parseArgs(args: string[]): {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (arg.startsWith("--")) {
+      const scopeOption = /^--(scope|scope-mode)=(.*)$/s.exec(arg);
+      if (scopeOption) {
+        const [, key, value] = scopeOption;
+        if (!key || !value || flags[key] !== undefined) emitJsonError("Scope options require a single value");
+        flags[key] = value;
+        continue;
+      }
       const key = arg.slice(2);
       const next = args[i + 1];
+      if (key === "scope" || key === "scope-mode") {
+        if (flags[key] !== undefined || !next || next.startsWith("--")) emitJsonError(`--${key} requires a single value`);
+      }
       if (next !== undefined && !next.startsWith("--")) {
         flags[key] = next;
         i++;
@@ -163,7 +173,16 @@ function invoke(command: string, args: string[], stdinCheckpoint?: unknown): Inv
   // Text is the CLI's native output format; JSON stays available via --json so
   // pipelines that parse the response keep working.
   if (flags.json === "true") q.format = "json";
+  if (flags["scope-fields"] === "true") q.scopeFields = "true";
 
+  if (flags.scope !== undefined || flags["scope-mode"] !== undefined) {
+    const direct = command === "activate" || (command === "concept" && positional[0] === "body");
+    const graph = command === "graph" && (positional[0] === "read" || positional[0] === "export");
+    if (!direct && !graph && command !== "search" && command !== "viz") emitJsonError("Unsupported scope option for this command");
+    if (direct && flags["scope-mode"] !== undefined) emitJsonError("Direct reads require exact scope");
+    q.scope = flags.scope;
+    q.scopeMode = flags["scope-mode"];
+  }
   switch (command) {
     case "status": {
       return { method: "GET", path: "/health", query: {} };
@@ -184,7 +203,7 @@ function invoke(command: string, args: string[], stdinCheckpoint?: unknown): Inv
     }
 
     case "search": {
-      const keyword = requirePositional(positional[0], "Usage: x-sage search <keyword> [--format manifest] [--json]");
+      const keyword = requirePositional(positional[0], "Usage: x-sage search <keyword> [--scope PATH] [--scope-mode exact|subtree] [--format manifest] [--json]");
       q.format = flags.format === "manifest" ? "manifest" : flags.json === "true" ? "json" : "text";
       return { method: "GET", path: "/search", query: { ...q, q: keyword } };
     }
@@ -365,7 +384,7 @@ function invoke(command: string, args: string[], stdinCheckpoint?: unknown): Inv
         const exportPath = subcmd === "export" ? requirePositional(positional[1], "Usage: x-sage graph export <path> [--semantic]") : undefined;
         return {
           method: "GET", path: "/graph",
-          query: { semantic: flags.semantic === "true" ? "true" : undefined },
+          query: { ...q, semantic: flags.semantic === "true" ? "true" : undefined },
           ...(exportPath === undefined ? {} : { exportPath }),
         };
       }
@@ -472,6 +491,18 @@ function invoke(command: string, args: string[], stdinCheckpoint?: unknown): Inv
 
     case "proposals": {
       const subcmd = positional[0];
+      if (subcmd === "create") {
+        const file = requirePositional(positional[1], "Usage: x-sage proposals create <request.json|->");
+        return { method: "POST", path: "/proposals", query: q, jsonFile: file };
+      }
+      if (subcmd === "approve" || subcmd === "reject") {
+        const id = requirePositional(positional[1], "Supply the proposal ID returned by proposals create");
+        if (!/^prp_[1-9]\d*$/.test(id) || !flags.note || !flags.revision || !flags["payload-sha256"]) {
+          emitUsageError("Review requires prp_<id>, --note, --revision and --payload-sha256 from proposals show");
+        }
+        return { method: "POST", path: `/proposals/${id}/review`, query: q,
+          body: { decision: subcmd, note: flags.note, revision: flags.revision, payloadSha256: flags["payload-sha256"] } };
+      }
       if (subcmd === "show") {
         const file = requirePositional(positional[1], "Usage: x-sage proposals show <proposal-file> [--format diff|json]");
         return {
@@ -490,13 +521,14 @@ function invoke(command: string, args: string[], stdinCheckpoint?: unknown): Inv
         };
       }
       if (subcmd !== undefined && subcmd !== "list") emitUsageError(usage());
-      return { method: "GET", path: "/proposals", query: { format: flags.json === "true" ? "json" : "text" } };
+      return { method: "GET", path: "/proposals", query: { ...q, format: q.format ?? "text" } };
     }
 
     case "viz": {
       const subcmd = positional[0];
       if (subcmd === "stats" || subcmd === undefined) {
-        return { method: "GET", path: "/viz", query: { format: "text" } };
+        if (q.scope !== undefined || q.scopeMode !== undefined) q.view = "topology";
+        return { method: "GET", path: "/viz", query: { ...q, format: "text" } };
       }
       // The full payload is JSON; the CLI writes it wherever the caller asked.
       // No default path: `public/` no longer exists, and a stray artifact in the
@@ -505,7 +537,7 @@ function invoke(command: string, args: string[], stdinCheckpoint?: unknown): Inv
       if (output === undefined) {
         emitJsonError("Usage: x-sage viz export <path>   (the web UI reads /api/viz; no default path)");
       }
-      return { method: "GET", path: "/viz", query: { format: "json" }, exportPath: output };
+      return { method: "GET", path: "/viz", query: { ...q, format: "json" }, exportPath: output };
     }
 
     default:
@@ -522,6 +554,7 @@ Usage: x-sage <command> [args] [flags]
 Connection:
   --server <url>                        Server base URL
   --token <token>                       Bearer token for an authenticated server
+  --scope-fields                          Include ordered tags and scope on JSON reads
   --kb <id>                             Select a KB on the public REST server
 
   Resolution: flags > environment > config file.
@@ -548,8 +581,8 @@ Read:
   status                                Show service health and reported authority
   kb list | meta [--identity]            List KBs or show metadata
   manifest [--write]                    Render MANIFEST.md; --write persists it
-  search <keyword> [--format manifest] [--json]
-  activate <id> [--format ai|human] [--depth N] [--strategy S]
+  search <keyword> [--scope PATH] [--scope-mode exact|subtree] [--format manifest] [--json]
+  activate <id> [--scope PATH] [--format ai|human] [--depth N] [--strategy S]
                                         S = exploration|validation|generation
   path <from-id> <to-id>
   edges <id> [--type T] [--dir in|out|both] [--derived] [--json]
@@ -559,20 +592,22 @@ Validate:
 
 Write-back (needs --token when the server requires one):
   concept body <id> [--format json|markdown]   Read the body + revision
-  concept create <request.json|->             Submit frontmatter and body for creation
+  concept create <request.json|->             Submit frontmatter (tags or domain, optional scope) and body
   propose-edge <from> <type> <target> [--confidence C]
   refine-atom <concept-id> --atom "text" [--reason "text"]
   refine-body <id> --file <path|-> --expected-revision <rev> --reason "why"
-  proposals list | proposals show <file> | proposals merge [file|all] [--json]
+  proposals list [--scope-fields] | proposals show <file> | proposals merge [file|all] [--json]
+  proposals create <request.json|->             submit frontmatter, body and reason for review
+  proposals approve|reject prp_<id> --revision N --payload-sha256 HEX --note TEXT
   frontier list | frontier add <concept> --source "..." --reason "..." [--priority P]
   checkpoint create <id> [session] | read <id> [session] | save -   (save reads stdin)
 
 Graph:
-  graph read | export <path> [--semantic]
+  graph read | export <path> [--semantic] [--scope PATH] [--scope-mode exact|subtree]
   graph generate [--manifest] | validate
 
 Viz:
-  viz stats | viz export <path>
+  viz stats | viz export <path> [--scope PATH] [--scope-mode exact|subtree]
 
 Offline administration (use a source checkout):
   admin archive|plan|import|backup|restore [--workspace <path>] <tool arguments>
@@ -648,6 +683,15 @@ async function runRemote(
     emitJsonError(`cannot reach ${url.origin}: ${detail}`);
   }
 
+  if (response.ok && (invocation.query.scope !== undefined || invocation.query.scopeMode !== undefined)) {
+    const mode = response.headers.get("X-Sage-Scope-Mode");
+    const expectedMode = invocation.path.startsWith("/concepts/") ? "exact" : invocation.query.scopeMode;
+    if (!invocation.query.scope || response.headers.get("X-Sage-Scope") !== invocation.query.scope ||
+        (mode !== "exact" && mode !== "subtree") || (expectedMode !== undefined && expectedMode !== mode)) {
+      await response.body?.cancel();
+      emitJsonError("Server did not confirm the requested scope and mode.");
+    }
+  }
   if (invocation.octetResponse && response.ok) {
     if (response.headers.get("content-type") !== "application/octet-stream") {
       emitJsonError("Expected a binary response from the private Rust endpoint.");
@@ -815,9 +859,17 @@ async function main(): Promise<void> {
     const file = invocation.jsonFile;
     const body = file === "-" ? await new Response(Bun.stdin.stream()).text() : await Bun.file(file).text();
     try {
-      invocation.body = JSON.parse(body);
+      const value = JSON.parse(body);
+      if (invocation.path === "/proposals") {
+        if (!value || typeof value !== "object" || Array.isArray(value) || (value.kind !== undefined && value.kind !== "term-create")) {
+          emitJsonError("proposals create requires a term-create draft with frontmatter, body and reason.");
+        }
+        invocation.body = { ...value, kind: "term-create" };
+      } else {
+        invocation.body = value;
+      }
     } catch {
-      emitJsonError("concept create requires a JSON object with frontmatter and body.");
+      emitJsonError(`${invocation.path === "/proposals" ? "proposals" : "concept"} create requires a JSON object with frontmatter and body.`);
     }
   }
 

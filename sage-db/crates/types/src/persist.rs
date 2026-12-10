@@ -662,9 +662,27 @@ pub struct CreationAudit {
     pub created_at: i64,
 }
 
+/// Maximum encoded byte length of a term scope path.
+pub const MAX_SCOPE_BYTES: u32 = 200;
+
+/// Whether a term scope is a bounded dot-separated ASCII path.
+#[must_use]
+pub fn valid_term_scope(scope: &str) -> bool {
+    scope.len() <= MAX_SCOPE_BYTES as usize
+        && scope.split('.').count() <= 8
+        && scope.split('.').all(|segment| {
+            !segment.is_empty()
+                && segment
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+}
+
 /// A complete term after-image.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct TermRecord {
+    /// Optional retrieval path, immutable once assigned.
+    pub scope: Option<String>,
     /// Identity.
     pub key: RecordKey,
     /// Revision, first is 1.

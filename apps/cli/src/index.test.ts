@@ -789,3 +789,42 @@ describe("native commands", () => {
     }
   });
 });
+
+test("concept create, scoped search and exact activation share the public REST contract", async () => {
+  const root = await copyKb();
+  try {
+    const options = { kbRoot: root };
+    const frontmatter = { id: "scope-probe", layer: 1, atom: "Scope probe", confidence: "confirmed",
+      source: "domain", tags: ["physics", "education"], scope: "science.physics", triggers: ["probe"] };
+    const created = await againstServer(["concept", "create", "-"], {
+      ...options, stdin: JSON.stringify({ frontmatter, body: "Scoped fixture." }),
+    });
+    expect(created.exitCode).toBe(0);
+    const query = ["search", "probe", "--json", "--scope", "science"];
+    const subtree = await againstServer(query, options);
+    expect(JSON.parse(subtree.stdout)).toMatchObject({ scope: "science", scopeMode: "subtree", results: [{ id: "scope-probe" }] });
+    const exact = await againstServer([...query, "--scope-mode", "exact"], options);
+    expect(JSON.parse(exact.stdout).results).toEqual([]);
+    const correct = await againstServer(["activate", "scope-probe", "--scope", "science.physics", "--json"], options);
+    expect(JSON.parse(correct.stdout).node).toMatchObject({ scope: "science.physics", tags: frontmatter.tags, domain: frontmatter.tags });
+    const mismatch = await againstServer(["activate", "scope-probe", "--scope", "science"], options);
+    expect(mismatch.exitCode).toBe(1);
+    expect(mismatch.stderr).toContain("SCOPE_MISMATCH");
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("scoped clients reject successful legacy responses before printing text or writing an export", async () => {
+  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response("unscoped content") });
+  try {
+    for (const args of [["search", "a"], ["activate", "a", "--format", "human"], ["graph", "read"]]) {
+      const result = await run(["--server", server.url.origin, ...args, "--scope", "science"]);
+      expect(result.exitCode).toBe(1);
+      expect(result.stdout).toBe("");
+      expect(result.stderr).toContain("did not confirm");
+    }
+  } finally {
+    server.stop(true);
+  }
+});

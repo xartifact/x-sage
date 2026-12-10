@@ -136,6 +136,9 @@ message TermCreate {
   repeated string triggers = 8;
   string declared_author = 9;
   string reason = 10;
+  optional string scope = 11;
+  // Ordered alias for domains. Both spellings must agree if supplied together.
+  repeated string tags = 12;
 }
 
 // Legacy filename plus the same authored payload as the native relation submission.
@@ -282,6 +285,7 @@ message DirectConceptCreate {
   // The authenticated service supplies the audit reason and leaves declared_author empty.
   TermCreate term = 1;
   repeated InitialConceptAssertion assertions = 2;
+  optional string scope = 3;
 }
 
 message InitialConceptAssertion {
@@ -347,6 +351,8 @@ message Limits {
 message ReadTermTextRequest {
   Envelope envelope = 1;
   string slug = 2;
+  // If supplied, verify the origin's exact path before reading its blob or graph.
+  optional string scope = 3;
 }
 
 message ReadTermTextResponse {
@@ -356,6 +362,7 @@ message ReadTermTextResponse {
   string slug = 4;
   string atom = 5;
   string body = 6;
+  optional string scope = 7;
 }
 
 // One active authored outgoing assertion on the same basis as the term.
@@ -416,6 +423,7 @@ message GraphSnapshotTerm {
   optional string legacy_source_path = 8;
   RecordKey key = 9;
   string revision = 10;
+  optional string scope = 11;
 }
 
 message GraphSnapshotAssertion {

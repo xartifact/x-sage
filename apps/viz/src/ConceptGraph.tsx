@@ -546,7 +546,7 @@ export default function ConceptGraph({
         <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 p-6 text-center text-muted-foreground">
           <Network className="size-8" />
           <p className="text-sm">当前视图没有概念</p>
-          <p className="text-xs">调整领域、关键词或筛选条件。</p>
+          <p className="text-xs">调整范围、主题标签、关键词或筛选条件。</p>
         </div>
       )}
       <svg

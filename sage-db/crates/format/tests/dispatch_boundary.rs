@@ -34,6 +34,7 @@ impl SharedLedger for Open {
 
 fn term() -> TermRecord {
     TermRecord {
+        scope: None,
         key: RecordKey::term(1),
         revision: RecordRevision::FIRST,
         retired: false,

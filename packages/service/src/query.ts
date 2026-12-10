@@ -8,6 +8,8 @@ import {
 import { traverse, hopSubgraph, shortestPath, targetsOf } from "@x-sage/core/graph";
 import type { KbContext } from "./kb.ts";
 import { buildGraph, semanticGraph } from "./graph.ts";
+import { ApiError } from "./http.ts";
+import { matchesScope, type ScopeSelection } from "./scope.ts";
 import { findConceptFile, readConceptRaw } from "./concepts.ts";
 
 /** Relation priority per activation mode; earlier entries expand first. */
@@ -24,6 +26,7 @@ export function isActivationStrategy(value: string): value is ActivationStrategy
 }
 
 export interface ActivateOptions {
+  scope?: string;
   strategy?: ActivationStrategy;
   /** Hops to expand. Defaults to 1, or 2 when a strategy is given. */
   depth?: number;
@@ -84,8 +87,9 @@ export async function activate(
   conceptId: string,
   options: ActivateOptions = {},
 ): Promise<Activation> {
-  const asserted = await buildGraph(ctx);
   const concept = await findConceptFile(ctx, conceptId);
+  if (options.scope && concept.file.frontmatter.scope !== options.scope) throw new ApiError(404, "SCOPE_MISMATCH");
+  const asserted = await buildGraph(ctx);
   const raw = await readConceptRaw(ctx, conceptId);
   return activateInGraph(asserted, conceptId, {
     raw,
@@ -144,9 +148,9 @@ export function activateInGraph(
 }
 
 /** Keyword lookup over the manifest. */
-export async function search(ctx: KbContext, keyword: string): Promise<ManifestRow[]> {
+export async function search(ctx: KbContext, keyword: string, selection?: ScopeSelection): Promise<ManifestRow[]> {
   const rows = await generateManifest(ctx.root);
-  return searchManifest(rows, keyword);
+  return searchManifest(selection ? rows.filter(row => matchesScope(row.scope, selection)) : rows, keyword);
 }
 
 export interface PathResult {

@@ -143,3 +143,26 @@ command -v -a x-sage                  # PATH 上是否还有更早的旧入口
 ```
 
 多个 `x-sage` 同时存在时，只有 PATH 里第一个会执行。装完新版本后这一步不是可选的。
+
+### 库内范围与主题标签
+
+`x-sage search 模型 --scope science` 使用当前库的默认模式。原生库目录的每个条目可以设置 `defaultScopeMode`，单库环境使用 `X_SAGE_DB_DEFAULT_SCOPE_MODE`。开发用 Markdown registry 条目使用相同的配置字段。允许值为 `exact` 和 `subtree`，缺省为 `subtree`。
+
+- `x-sage search 模型 --scope science --scope-mode exact --json` 只查指定位置。本次覆盖不会修改库设置。省略范围路径时搜索全库。
+- `x-sage viz stats --scope science --scope-mode subtree` 统计当前位置及其子路径。REST 使用 `GET /api/viz?view=topology&scope=science&scopeMode=subtree`。
+- `x-sage activate earth --scope science.planet` 校验精确位置。位置不同或条目未设置位置时返回 `SCOPE_MISMATCH`。
+- `x-sage concept create request.json` 接收 `{"frontmatter":{...},"body":"..."}`。在 frontmatter 使用 `tags` 或旧字段 `domain` 指定有序主题标签，可另设 `scope`。同时提交两个标签字段时，值及顺序须一致。
+
+`graph read --scope science --semantic` 仅显示两端位于所选范围的边。派生关系按完整知识库推导，因此其 `derived` 证据链可以引用范围外的中间概念。范围只限制展示。范围图 JSON 的 `meta.conceptCount` 和 `meta.edgeCount` 对应该次响应的节点、边数。
+
+旧客户端使用默认或显式 JSON 格式时，仍读取原有字段。CLI 加 `--scope-fields`（REST 为 `scopeFields=true`）可读取 `tags`、`domain` 和实际位置。限定范围时，每个搜索命中携带自己的精确位置。范围图与搜索的 `publication` 相同才可合并显示。CLI 校验响应头 `X-Sage-Scope` 和 `X-Sage-Scope-Mode`，旧服务未确认范围时返回失败。
+
+通过原生库的公共 REST 服务提交待审新概念，使用 `POST /api/proposals`，JSON 包含 `kind: "term-create"`、`frontmatter`、`body` 与 `reason`。主题标签和精确路径随草稿一同审阅。响应中的 `id` 为待审提案标识，此时概念尚未发布。
+
+`x-sage proposals create request.json` 提交同一草稿，文件内可省略 `kind`，也可用 `-` 从 stdin 读取。使用 `x-sage proposals list --scope-fields` 查看新增概念提案，再用 `x-sage proposals show prp_1 --json` 核对范围、标签和正文。使用预览中的 `proposal.revision` 和 `payloadSha256` 单独审阅该提案：
+
+```bash
+x-sage proposals approve prp_1 --revision "$revision" --payload-sha256 "$digest" --note "已核对范围与正文"
+```
+
+将 `approve` 换成 `reject` 即可拒绝。预览过期时服务返回 HTTP 409，需重新查看提案。

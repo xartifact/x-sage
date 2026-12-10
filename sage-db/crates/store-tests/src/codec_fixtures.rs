@@ -286,6 +286,7 @@ mod independent_encode_vector {
     /// atom, a single domain and trigger, and all optional fields absent.
     fn minimal_term() -> TermRecord {
         TermRecord {
+            scope: None,
             key: RecordKey::term(1),
             revision: RecordRevision::FIRST,
             retired: false,
@@ -669,6 +670,7 @@ mod independent_revision_encode_vectors {
     /// assertion is "encoder emits the derived set verbatim, in canonical position".
     fn current_record(retired: bool, changed: &[u16]) -> TermRecord {
         TermRecord {
+            scope: None,
             key: RecordKey::term(1),
             revision: RecordRevision::new(2).expect("2 is a valid revision"),
             retired,
@@ -848,6 +850,7 @@ mod independent_extensions_encode_vector {
             .expect("a valid extension key");
 
         TermRecord {
+            scope: None,
             key: RecordKey::term(3),
             revision: RecordRevision::FIRST,
             retired: false,
@@ -1280,6 +1283,7 @@ mod independent_legacy_provenance_vector {
     /// `recorded_by` without pretending it is authenticated.
     fn imported_term() -> TermRecord {
         TermRecord {
+            scope: None,
             key: RecordKey::term(4),
             revision: RecordRevision::FIRST,
             retired: false,

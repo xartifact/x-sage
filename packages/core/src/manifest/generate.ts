@@ -30,6 +30,7 @@ export async function generateManifest(kbPath: string): Promise<ManifestRow[]> {
         id: concept.frontmatter.id,
         atom: concept.frontmatter.atom,
         layer: concept.frontmatter.layer,
+        ...(concept.frontmatter.scope === undefined ? {} : { scope: concept.frontmatter.scope }),
         domain: concept.frontmatter.domain,
         confidence: concept.frontmatter.confidence,
         source: concept.frontmatter.source,

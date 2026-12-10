@@ -397,6 +397,7 @@ fn invalid_from_decode(error: DecodeError) -> InvalidArgument {
         | DecodeError::EventFlags { .. }
         | DecodeError::UnregisteredField { .. }
         | DecodeError::InvalidExtensionKey
+        | DecodeError::InvalidTermScope
         | DecodeError::InvalidCheckpointLocation
         | DecodeError::MissingField { .. }
         | DecodeError::ForbiddenField { .. }

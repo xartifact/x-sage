@@ -85,10 +85,14 @@ export default function DetailPanel({
         <Separator />
         <section className="space-y-3">
           <h3 className="text-sm font-semibold">
-            领域与触发词
+            范围路径
           </h3>
           <div className="flex flex-wrap gap-1.5">
-            {[...new Set(node.domain)].map((d) => (
+            <span>{node.scope ?? "未设置"}</span>
+          </div>
+          <h3 className="text-sm font-semibold">主题标签与触发词</h3>
+          <div className="flex flex-wrap gap-1.5">
+            {[...new Set(node.tags ?? node.domain)].map((d) => (
               <Badge key={`domain-${d}`} variant="secondary" title={d}>
                 {domainName(d)}
               </Badge>

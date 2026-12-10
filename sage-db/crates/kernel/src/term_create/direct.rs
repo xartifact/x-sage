@@ -287,6 +287,10 @@ pub fn create_direct(
         None => map_format(typed::raw_hash(&body, ledger))?,
     };
     let term = TermRecord {
+        scope: draft
+            .scope
+            .map(|s| admitted_string(s, ledger))
+            .transpose()?,
         key,
         revision: RecordRevision::FIRST,
         retired: false,

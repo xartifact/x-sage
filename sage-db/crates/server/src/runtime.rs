@@ -52,6 +52,7 @@ pub(crate) struct Service<'a, F: FileSystem> {
     random: File,
     source_identity: &'static str,
     graph_cache: GraphCache,
+    scope_index: crate::scope_index::ScopeIndex,
 }
 
 impl<'a, F: FileSystem> Service<'a, F> {
@@ -67,6 +68,7 @@ impl<'a, F: FileSystem> Service<'a, F> {
             random,
             source_identity,
             graph_cache: GraphCache::default(),
+            scope_index: Default::default(),
         }
     }
 
@@ -182,6 +184,7 @@ impl<'a, F: FileSystem> Service<'a, F> {
             Route::Manifest | Route::ManifestRebuild | Route::Search => {
                 return crate::manifest_search::serve(
                     &self.store,
+                    &mut self.scope_index,
                     &grants,
                     &exchange.head,
                     exchange.stream,
@@ -193,7 +196,7 @@ impl<'a, F: FileSystem> Service<'a, F> {
                 return crate::graph_viz::serve(
                     &mut self.store,
                     &grants,
-                    &mut self.graph_cache,
+                    (&mut self.graph_cache, &mut self.scope_index),
                     &exchange.head,
                     exchange.stream,
                     exchange.deadline,
@@ -308,7 +311,7 @@ impl<'a, F: FileSystem> Service<'a, F> {
                 crate::activation::serve_term_text(
                     &mut self.store,
                     &grants,
-                    &dto.slug,
+                    dto,
                     &exchange.head,
                     exchange.stream,
                     exchange.deadline,

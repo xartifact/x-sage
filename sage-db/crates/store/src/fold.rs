@@ -473,6 +473,8 @@ pub enum FoldDefect {
     /// The sum genuinely overflowed: no allocator was consulted and no allowance refused, so this is neither `Allocation`
     /// nor `Budget`, and saturating would hand a wrapped figure to `adopt_retained`.
     ExtentOverflow,
+    /// A Term revision removed or replaced an assigned retrieval path.
+    TermScopeChanged,
     /// A revision did not continue its identity's chain.
     ///
     /// A creation must be revision 1 and an update must be `previous + 1`. This is a property of the candidate or the
@@ -1368,6 +1370,14 @@ impl StateFold {
                 found: revision,
             });
         }
+        if let (Ok(at), FoldedRecord::Term(next)) = (current_slot, &record)
+            && let Some(previous) = self.revision_owner(&identity, self.current[at].1)
+            && let FoldedRecord::Term(previous) = previous.get()
+            && previous.scope.is_some()
+            && previous.scope != next.scope
+        {
+            return FoldOutcome::Defect(FoldDefect::TermScopeChanged);
+        }
         // Revisions and current own separate keys. Copy the second key only when
         // current gains a row, admitting and reserving that String before insertion.
         let new_current_key = if current_slot.is_err() {
@@ -2039,6 +2049,7 @@ fn record_owned_bytes(record: &FoldedRecord) -> Result<u64, FoldDefect> {
             }
         }
         FoldedRecord::Term(r) => {
+            t.add(opt(&r.scope)?)?;
             t.add(s(&r.slug)?)?;
             t.add(s(&r.atom)?)?;
             t.add(strs(&r.domains)?)?;

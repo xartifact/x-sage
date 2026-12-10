@@ -38,6 +38,8 @@ struct Term<'a> {
     atom: &'a str,
     layer: u8,
     domains: &'a [String],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<&'a str>,
     confidence: &'static str,
     source: &'static str,
     triggers: &'a [String],
@@ -109,6 +111,7 @@ pub(crate) fn serve<'a, F: FileSystem>(
                 atom: &term.atom,
                 layer: term.layer.get(),
                 domains: &term.domains,
+                scope: term.scope.as_deref(),
                 confidence: term.confidence.as_str(),
                 source: crate::activation::source_label(term.source),
                 triggers: &term.triggers,

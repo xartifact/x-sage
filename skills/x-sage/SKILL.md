@@ -83,6 +83,12 @@ x-sage status    # authority: "sage-db" | "markdown", mode, databaseReady
 - 写 KB 文件一律 `writeFileAtomic`（同目录临时文件 + rename），并发合并走 `withKbLock`。
   裸 `writeFile` 会截断后写入，崩溃即留下不可解析的概念文件。
 
+## 阶段一范围检索（US-587 候选）
+
+Rust 的 `ScopeIndex` 将活动 Term 的定位路径与 RecordKey 排序。exact 访问相等切片，subtree 另取完整段后代切片；基础图继续用 CSR。目录只在内存中保留，以完整 `ViewBasis`（KB UUID、版本、manifest 哈希）复用。无关发布也允许触发重建。预算不足的冷构建返回 `INDEX_NOT_READY`；回归检验应同时覆盖基础图可读、旧目录失效和下次重试。
+
+Bun 按请求、所选 KB 的 catalog 配置、内置 subtree 依次解析模式。验证范围搜索时，核查每个命中的实际路径和发布依据。直读先精确校验起点，匹配后保留跨范围闭包。旧后端忽略参数时，客户端和网关应拒绝使用缺乏范围证明的成功响应。对旧格式做字节对照；原有客户端也会显式传 `format=json`。阶段一的存储、查询和真实链路验收矩阵见[设计草案](../../docs/design/term-scope-stage1.md)。
+
 ## 仓库布局
 
 ```

@@ -432,6 +432,24 @@ struct ProposalPreview<'a> {
     preview: Preview<'a>,
 }
 
+struct TermPlacement<'a> {
+    domains: Vec<String>,
+    scope: Option<&'a str>,
+}
+
+impl Serialize for TermPlacement<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("domains", &self.domains)?;
+        if let Some(scope) = self.scope {
+            map.serialize_entry("scope", scope)?;
+            map.serialize_entry("tags", &self.domains)?;
+        }
+        map.end()
+    }
+}
+
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 enum Preview<'a> {
@@ -446,7 +464,8 @@ enum Preview<'a> {
         atom: &'a str,
         body: &'a str,
         layer: u8,
-        domains: Vec<String>,
+        #[serde(flatten)]
+        placement: TermPlacement<'a>,
         confidence: &'static str,
         source: &'static str,
         triggers: Vec<String>,
@@ -512,7 +531,10 @@ fn proposal_preview<'a>(
                 atom: draft.atom,
                 body: draft.body,
                 layer: draft.layer.get(),
-                domains: draft.domains,
+                placement: TermPlacement {
+                    domains: draft.domains,
+                    scope: draft.scope,
+                },
                 confidence: draft.confidence.as_str(),
                 source: crate::activation::source_label(draft.source),
                 triggers: draft.triggers,
@@ -700,6 +722,32 @@ fn proposals(
 #[cfg(test)]
 mod tests {
     use super::legacy_row;
+
+    #[test]
+    fn term_preview_preserves_legacy_json_and_displays_reviewed_scope_and_tags() {
+        let preview = |scope| super::Preview::TermCreate {
+            slug: "model",
+            atom: "Model",
+            body: "# Model",
+            layer: 1,
+            placement: super::TermPlacement {
+                domains: vec!["z".into(), "a".into()],
+                scope,
+            },
+            confidence: "confirmed",
+            source: "domain",
+            triggers: vec!["model".into()],
+            reason: "Reason",
+        };
+        assert_eq!(
+            serde_json::to_string(&preview(None)).unwrap(),
+            r##"{"kind":"term-create","slug":"model","atom":"Model","body":"# Model","layer":1,"domains":["z","a"],"confidence":"confirmed","source":"domain","triggers":["model"],"reason":"Reason"}"##
+        );
+        let scoped = serde_json::to_value(preview(Some("science.physics"))).unwrap();
+        assert_eq!(scoped["scope"], "science.physics");
+        assert_eq!(scoped["tags"], serde_json::json!(["z", "a"]));
+        assert_eq!(scoped["tags"], scoped["domains"]);
+    }
 
     #[test]
     fn legacy_row_requires_bound_source_ordinal_and_preserves_spelling() {

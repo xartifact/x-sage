@@ -88,3 +88,9 @@ test("the graph renderers share explicit and contextual name visibility", () => 
   expect(showGraphLabel("auto", 0, false, false, false)).toBe(false);
   expect(showGraphLabel("auto", 0, false, false, true)).toBe(true);
 });
+
+test("server-ranked scoped hits intersect tags and layers without local keyword re-ranking", () => {
+  const filtered = browseGraph(graph, { ...filters, resultIds: ["checklist", "catalog", "plan"], query: "term" });
+  expect(filtered.matches.map(node => node.id)).toEqual(["checklist", "plan"]);
+  expect(browseGraph(graph, { ...filters, resultIds: [] }).nodes).toEqual([]);
+});

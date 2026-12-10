@@ -4,6 +4,7 @@ import type { KbContext } from "./kb.ts";
 
 /** A concept as the visualiser needs it: graph metadata plus prose. */
 export interface VizNode extends GraphNode {
+  tags?: string[];
   source: Source;
   triggers: string[];
   molecule: string;
@@ -39,7 +40,7 @@ export interface VizPayload {
  * building it from the same loader the CLI uses keeps the two views in sync, and
  * at ~2.6 ms per KB there is no reason to cache a stale copy on disk.
  */
-export async function buildVizPayload(ctx: KbContext): Promise<VizPayload> {
+export async function buildVizPayload(ctx: KbContext, tags = false): Promise<VizPayload> {
   const { concepts } = await loadConcepts(ctx);
 
   const nodes: VizNode[] = [];
@@ -50,34 +51,37 @@ export async function buildVizPayload(ctx: KbContext): Promise<VizPayload> {
       id: frontmatter.id,
       atom: frontmatter.atom,
       layer: frontmatter.layer,
+      ...(frontmatter.scope === undefined ? {} : { scope: frontmatter.scope }),
       domain: frontmatter.domain,
       confidence: frontmatter.confidence,
       filePath: concept.filePath,
     };
-    nodes.push(vizNode(node, frontmatter, molecule));
+    nodes.push(vizNode(node, frontmatter, molecule, tags));
     for (const edge of frontmatter.edges) assertions.push({ from: frontmatter.id, ...edge });
   }
   return { nodes, ...vizFacts(nodes, assertions) };
 }
 
 /** Database bodies and graph metadata must describe the same captured basis. */
-export function vizFromGraph(graph: Graph, rows: ManifestRow[], bodies: ReadonlyMap<string, string>): VizPayload {
+export function vizFromGraph(graph: Graph, rows: ManifestRow[], bodies: ReadonlyMap<string, string>, tags = false): VizPayload {
   const metadata = new Map(rows.map((row) => [row.id, row]));
   const nodes = graph.nodes.map((node) => {
     const term = metadata.get(node.id);
     const body = bodies.get(node.id);
     if (term === undefined || body === undefined) throw new Error("Incomplete visualizer snapshot");
-    return vizNode(node, term, body.trim());
+    return vizNode(node, term, body.trim(), tags);
   });
   return { nodes, ...vizFacts(nodes, graph.edges) };
 }
 
-function vizNode(node: GraphNode, term: Pick<ManifestRow, "source" | "triggers">, molecule: string): VizNode {
+function vizNode(node: GraphNode, term: Pick<ManifestRow, "source" | "triggers">, molecule: string, tags: boolean): VizNode {
   return {
     id: node.id,
     atom: node.atom,
     layer: node.layer,
     domain: node.domain,
+    ...(tags ? { tags: node.domain } : {}),
+    ...(!tags || node.scope === undefined ? {} : { scope: node.scope }),
     confidence: node.confidence,
     source: term.source,
     triggers: term.triggers,

@@ -376,6 +376,7 @@ fn typed_term(
 /// A base term record whose only meaningful fields are the ones the scan asserts.
 fn base_term(id: u32) -> sage_db_types::persist::TermRecord {
     sage_db_types::persist::TermRecord {
+        scope: None,
         key: RecordKey::term(id),
         revision: RecordRevision::FIRST,
         retired: false,

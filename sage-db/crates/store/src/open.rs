@@ -189,6 +189,8 @@ pub enum CorruptReason {
     DigestMismatch,
     /// A replayed version's revision continuity was broken.
     RevisionDiscontinuity,
+    /// An assigned Term scope changed in a later revision.
+    TermScopeChanged,
     /// A manifest's version is not the predecessor's successor.
     VersionDiscontinuity,
     /// A prior link is false even though the tail is self-consistent.
@@ -909,6 +911,7 @@ pub(crate) fn fold_failure(error: crate::fold::FoldDefect) -> OpenRefusal {
         FoldDefect::RevisionDiscontinuity { .. } => {
             OpenRefusal::Corrupt(CorruptReason::RevisionDiscontinuity)
         }
+        FoldDefect::TermScopeChanged => OpenRefusal::Corrupt(CorruptReason::TermScopeChanged),
         FoldDefect::HistoryCollision { .. } => {
             OpenRefusal::Corrupt(CorruptReason::HistoryCollision)
         }

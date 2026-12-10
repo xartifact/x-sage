@@ -34,6 +34,7 @@ export async function generateGraph(kbPath: string): Promise<Graph> {
         id: concept.frontmatter.id,
         atom: concept.frontmatter.atom,
         layer: concept.frontmatter.layer,
+        ...(concept.frontmatter.scope === undefined ? {} : { scope: concept.frontmatter.scope }),
         domain: concept.frontmatter.domain,
         confidence: concept.frontmatter.confidence,
         filePath: concept.filePath,

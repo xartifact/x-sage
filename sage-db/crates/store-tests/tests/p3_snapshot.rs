@@ -275,6 +275,7 @@ fn checkpoint_record(id: u128, concept: u32) -> SessionCheckpointRecord {
 /// revision of the same record rather than a different one.
 fn term_record(id: u32) -> TermRecord {
     TermRecord {
+        scope: None,
         key: RecordKey::term(id),
         revision: RecordRevision::FIRST,
         retired: false,

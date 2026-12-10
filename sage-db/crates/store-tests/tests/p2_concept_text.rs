@@ -203,6 +203,7 @@ fn prepared(outcome: FormatOutcome<OwnedEvent>) -> OwnedEvent {
 fn term_record(retired: bool) -> TermRecord {
     let body_ref = raw_sha256(BODY);
     TermRecord {
+        scope: Some("science.math".into()),
         key: term_key(),
         revision: RecordRevision::FIRST,
         retired,
@@ -571,6 +572,7 @@ fn an_atom_only_edit_leaves_the_body_ref_untouched() {
     .expect("approve");
 
     let term = term_at(&store, &mut l);
+    assert_eq!(term.scope.as_deref(), Some("science.math"));
     assert_eq!(term.atom, "atom only", "the atom was replaced");
     assert_eq!(
         term.body_ref,

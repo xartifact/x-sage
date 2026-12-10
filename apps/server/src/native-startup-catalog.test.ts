@@ -76,12 +76,12 @@ test("a catalog file connects every database and aggregates readiness", async ()
     const catalogPath = join(directory, "catalog.json");
     const entries = [
       {
-        id: "default", isDefault: true, url: first.url.href, kbUuid: KB, kbSlug: "default",
+        id: "default", isDefault: true, defaultScopeMode: "exact", url: first.url.href, kbUuid: KB, kbSlug: "default",
         sourceIdentity: SHA, readTokenFile: firstRead, auxTokenFile: firstAux,
         conceptTokenFile: firstConcept, projectionDir: join(directory, "projection-default"),
       },
       {
-        id: "moying", isDefault: false, url: second.url.href, kbUuid: KB, kbSlug: "moying",
+        id: "moying", isDefault: false, defaultScopeMode: "subtree", url: second.url.href, kbUuid: KB, kbSlug: "moying",
         sourceIdentity: SHA, readTokenFile: secondReadFile, auxTokenFile: secondAuxFile,
         conceptTokenFile: secondConceptFile, projectionDir: join(directory, "projection-moying"),
       },
@@ -99,6 +99,7 @@ test("a catalog file connects every database and aggregates readiness", async ()
         { id: "default", name: "Default", isDefault: true },
         { id: "moying", name: "Moying", isDefault: false },
       ]);
+    expect(startup.catalog.knowledgeBases.map(entry => entry.defaultScopeMode)).toEqual(["exact", "subtree"]);
     expect((startup.catalog.knowledgeBases[1]!.reader as { kbSlug: string }).kbSlug).toBe("moying");
     expect(await startup.health()).toMatchObject({
       mode: "rehearsal",
@@ -148,6 +149,8 @@ test("ambiguous or shared credentials are refused before any request is served",
     // Two databases cannot share a credential: it is not scoped to one store.
     await expect(run([entry("default", true), { ...entry("moying", false), readTokenFile: write }]))
       .rejects.toThrow("repeats the credential");
+    await expect(run([{ ...entry("default", true), defaultScopeMode: "typo" }]))
+      .rejects.toThrow("Invalid defaultScopeMode");
     await expect(run([{ ...entry("default", true), isDefault: "yes" }]))
       .rejects.toThrow("requires isDefault");
   } finally {

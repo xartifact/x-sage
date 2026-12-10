@@ -16,6 +16,8 @@ export interface GraphNode {
   atom: string;
   layer: Layer;
   domain: Domain[];
+  tags?: string[];
+  scope?: string;
   confidence: Confidence;
   source: Source;
   triggers: string[];
@@ -49,7 +51,15 @@ export interface VizMeta {
   layerCounts: Record<string, number>;
 }
 
+export type ScopeMode = "exact" | "subtree";
+export type ScopeSelection = { path: string; mode: ScopeMode | "default" };
+export const wholeKb: ScopeSelection = { path: "", mode: "default" };
+export const scopePathPattern = String.raw`[a-z0-9\-]+(\.[a-z0-9\-]+){0,7}`;
+
 export interface GraphData {
+  publication?: string;
+  scope?: string;
+  scopeMode?: ScopeMode;
   nodes: GraphNode[];
   edges: Array<GraphEdge & GraphEdgeInfo>;
   meta?: VizMeta;

@@ -312,6 +312,36 @@ pub struct GraphCache {
     entry: Option<CachedGraph>,
 }
 
+impl GraphCache {
+    /// Read only CSR adjacency on an admitted publication. A cache hit needs no
+    /// borrowed record tables: scoped callers fetch just their selected after-images.
+    ///
+    /// # Errors
+    ///
+    /// Uses the same publication, import and resource checks as [`Snapshot::open_cached`].
+    pub fn base_graph<F: sage_db_store::fs::FileSystem>(
+        &mut self,
+        store: &mut Store<F>,
+        expectation: Expectation,
+        ledger: &mut AttemptLedger<'_>,
+    ) -> Result<&sage_db_types::BaseGraph, SnapshotBuildError> {
+        let (basis, id) = Snapshot::check(store, expectation, ledger)?;
+        if !self
+            .entry
+            .as_ref()
+            .is_some_and(|entry| entry.basis == basis && entry.id == id)
+        {
+            drop(Snapshot::open_cached(store, expectation, ledger, self)?);
+        }
+        Ok(self
+            .entry
+            .as_ref()
+            .ok_or(SnapshotBuildError::CountMismatch)?
+            .graph
+            .graph())
+    }
+}
+
 impl core::fmt::Debug for GraphCache {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("GraphCache")

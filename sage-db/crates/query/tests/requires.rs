@@ -120,6 +120,7 @@ fn term_record(id: u32) -> TermRecord {
 /// One term at an explicit layer, for the layer-order regression.
 fn term_record_in_layer(id: u32, layer: SemanticLayer) -> TermRecord {
     TermRecord {
+        scope: None,
         key: RecordKey::term(id),
         revision: RecordRevision::FIRST,
         retired: false,

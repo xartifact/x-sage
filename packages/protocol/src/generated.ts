@@ -198,6 +198,11 @@ export interface TermCreate {
   triggers: string[];
   declaredAuthor: string;
   reason: string;
+  scope?:
+    | string
+    | undefined;
+  /** Ordered alias for domains. Both spellings must agree if supplied together. */
+  tags: string[];
 }
 
 /** Legacy filename plus the same authored payload as the native relation submission. */
@@ -361,6 +366,7 @@ export interface DirectConceptCreate {
   /** The authenticated service supplies the audit reason and leaves declared_author empty. */
   term: TermCreate | undefined;
   assertions: InitialConceptAssertion[];
+  scope?: string | undefined;
 }
 
 export interface InitialConceptAssertion {
@@ -436,6 +442,8 @@ export interface Limits {
 export interface ReadTermTextRequest {
   envelope: Envelope | undefined;
   slug: string;
+  /** If supplied, verify the origin's exact path before reading its blob or graph. */
+  scope?: string | undefined;
 }
 
 export interface ReadTermTextResponse {
@@ -445,6 +453,7 @@ export interface ReadTermTextResponse {
   slug: string;
   atom: string;
   body: string;
+  scope?: string | undefined;
 }
 
 /** One active authored outgoing assertion on the same basis as the term. */
@@ -509,6 +518,7 @@ export interface GraphSnapshotTerm {
   legacySourcePath?: string | undefined;
   key: RecordKey | undefined;
   revision: string;
+  scope?: string | undefined;
 }
 
 export interface GraphSnapshotAssertion {

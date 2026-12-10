@@ -99,6 +99,7 @@ fn create_term(store: &mut Store<ObservingFs>, slug: &str) {
         meta(slug),
         DirectCreate {
             draft: Draft {
+                scope: None,
                 slug,
                 atom: "Original atom",
                 body: "# Original\n",

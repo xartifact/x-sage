@@ -1,5 +1,5 @@
 import {
-  ConceptFrontmatterSchema, ConceptIdSchema, ConfidenceSchema, EdgeSchema, EdgeTypeSchema,
+  SourceSchema, ConceptFrontmatterSchema, ConceptIdSchema, ConfidenceSchema, EdgeSchema, EdgeTypeSchema,
   GraphEdgeSchema, GraphNodeSchema, GraphSchema,
 } from "@x-sage/core/types";
 import type { ActivateOptions, Activation, EdgeHit, NativeTermReader } from "@x-sage/service";
@@ -24,7 +24,6 @@ const graphEdge = GraphEdgeSchema.extend({
 });
 const graphSchema = GraphSchema.extend({ nodes: nodeSchema.array(), edges: graphEdge.array() });
 const slugs = nativeSlug.array();
-const documentSchema = ConceptFrontmatterSchema.pick({ source: true }).extend({ edges: authoredEdge.array() });
 
 function summary(value: unknown) {
   const row = record(value);
@@ -35,19 +34,19 @@ function summary(value: unknown) {
   };
 }
 
-function checkEndpoints(edges: Activation["directEdges"], ids: Set<string>) {
+function checkEndpoints(edges: Activation["directEdges"], ids: Set<string>, allowOutsideWitness = false) {
   for (const edge of edges) {
-    if (!ids.has(edge.from) || !ids.has(edge.target) || edge.derived?.some(id => !ids.has(id))) {
+    if (!ids.has(edge.from) || !ids.has(edge.target) || (!allowOutsideWitness && edge.derived?.some(id => !ids.has(id)))) {
       throw unavailable();
     }
   }
 }
 
-export function publicationGraph(value: unknown) {
+export function publicationGraph(value: unknown, allowOutsideWitness = false) {
   const graph = graphSchema.parse(value);
   const ids = new Set(graph.nodes.map(node => node.id));
   if (ids.size !== graph.nodes.length) throw unavailable();
-  checkEndpoints(graph.edges, ids);
+  checkEndpoints(graph.edges, ids, allowOutsideWitness);
   return graph;
 }
 
@@ -93,7 +92,8 @@ export function publicationActivation(value: unknown, slug: string, options: Act
   const directEdges = graphEdge.array().parse(row.directEdges);
   checkEndpoints(directEdges, ids);
 
-  const document = documentSchema.parse(row.document);
+  const metadata = record(row.document);
+  const document = { source: SourceSchema.parse(metadata?.source), edges: authoredEdge.array().parse(metadata?.edges) };
   const frontmatter = ConceptFrontmatterSchema.parse({ ...origin.node, ...document, triggers: row.triggers });
   const facts = {
     concept: slug, strategy, depth, ...origin, triggers: frontmatter.triggers, directEdges, neighbors, visited,
