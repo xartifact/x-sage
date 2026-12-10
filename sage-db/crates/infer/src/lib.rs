@@ -36,6 +36,8 @@ pub mod path;
 pub mod proof;
 pub mod validate;
 
+use std::sync::OnceLock;
+
 use sage_db_types::{
     Annotation, BaseGraph, Budget, BudgetLimit, EngineVersion, ExecStats, FactRow, ProofArena,
     QueryControl, QueryError, RelationId, SourceExecutor, SourceQuery, SourceResult,
@@ -52,6 +54,50 @@ pub use validate::{MetricStatus, ValidationReport, Violation};
 /// Bumped when a change could alter results; two builds must agree semantically for
 /// the same rules, so this is provenance for cache keys, not a rule input.
 pub const ENGINE_VERSION: EngineVersion = EngineVersion::new(1);
+
+/// A lazily validated [`BaseGraph`] paired with the private record of whether
+/// whole-graph validation has already succeeded.
+///
+/// Construction admits the graph but does **not** validate it: the graph starts
+/// unchecked. The first [`OptimizedExecutor::solve_validated`] call validates the
+/// entire graph against the active rule profile with the caller's work meter and
+/// records success only when validation actually succeeds. Later calls on the same
+/// value skip exactly that validation; every query, resource and control guard still
+/// runs.
+///
+/// This type owns the graph, so the cached verdict cannot outlive or drift away
+/// from the data it describes. There is no identifier-based authority: the cache
+/// is success-only and private, and a failed or interrupted validation records
+/// nothing, so the next call validates again.
+///
+/// The check and the success-only set are not one atomic operation. Two concurrent
+/// first calls can therefore both run the cold validation and duplicate that work;
+/// the marker still becomes set exactly once. The production runtime calls this
+/// serially, so no blocking or extra concurrency control is added here.
+#[derive(Debug)]
+pub struct ValidatedGraph {
+    graph: BaseGraph,
+    validated: OnceLock<()>,
+}
+
+impl ValidatedGraph {
+    /// Wrap an immutable graph.
+    ///
+    /// The graph is unchecked until a validated solve succeeds.
+    #[must_use]
+    pub fn new(graph: BaseGraph) -> Self {
+        Self {
+            graph,
+            validated: OnceLock::new(),
+        }
+    }
+
+    /// The immutable graph this value owns.
+    #[must_use]
+    pub fn graph(&self) -> &BaseGraph {
+        &self.graph
+    }
+}
 
 /// The optimized executor.
 #[derive(Clone, Copy, Debug, Default)]
@@ -80,6 +126,54 @@ impl OptimizedExecutor {
         control: &dyn QueryControl,
         work: &mut Work,
     ) -> Result<SourceResult, QueryError> {
+        self.solve_common(graph, None, query, control, work)
+    }
+
+    /// Evaluate against an owned graph that remembers a successful validation.
+    ///
+    /// The first call validates the entire graph with `work` before evaluating the
+    /// query. Once that validation has actually succeeded it is skipped on later
+    /// calls: all query, resource and control guards still run, and the same
+    /// evaluation path continues. A validation that failed or was interrupted
+    /// records nothing, so the next call validates again.
+    ///
+    /// Validation success belongs to the immutable graph, not to the query outcome.
+    /// If validation succeeds and the subsequent query evaluation then refuses — for
+    /// example because the budget is exhausted, control stops, a proof cannot be
+    /// produced, or the query is malformed — the marker remains set, because the graph
+    /// itself is still known valid. The next call skips only validation; it still runs
+    /// every guard and the full evaluation.
+    ///
+    /// The success-only check/set is deliberately not one atomic section. Concurrent
+    /// first calls may duplicate the cold validation work, though only one marker set
+    /// is retained. The production runtime is serial, so no blocking is added.
+    ///
+    /// # Errors
+    /// The same errors as [`Self::solve_with_work`]. Validation failures and
+    /// budget/control stops during validation are never remembered as success.
+    pub fn solve_validated(
+        &self,
+        validated: &ValidatedGraph,
+        query: &SourceQuery,
+        control: &dyn QueryControl,
+        work: &mut Work,
+    ) -> Result<SourceResult, QueryError> {
+        self.solve_common(validated.graph(), Some(validated), query, control, work)
+    }
+
+    /// Shared evaluation path for raw and validated entry points.
+    ///
+    /// `validated` is present only for [`Self::solve_validated`]. When it says the
+    /// graph was already validated, whole-graph validation is skipped; otherwise it
+    /// runs before evaluation and success is recorded on the wrapper.
+    fn solve_common(
+        &self,
+        graph: &BaseGraph,
+        validated: Option<&ValidatedGraph>,
+        query: &SourceQuery,
+        control: &dyn QueryControl,
+        work: &mut Work,
+    ) -> Result<SourceResult, QueryError> {
         if work.budget() != query.budget {
             return Err(QueryError::InvalidRequest {
                 reason: "query and shared work meter have different ceilings",
@@ -98,17 +192,29 @@ impl OptimizedExecutor {
         // fact queries; only an explicit transitive `+` request is a future DSL
         // concern, not a property of this interface.
 
-        // Whole-candidate validation runs as part of every solve: a query against an
-        // invalid candidate must not return facts that the profile forbids.
-        let report = validate::validate(graph, control, work)?;
-        if !report.is_valid() {
-            work.check_exit(control)?;
-            return Err(QueryError::InvalidRequest {
-                reason: "candidate graph violates the active rule profile",
-            });
+        // Whole-candidate validation runs unless this exact wrapper already recorded
+        // a successful pass. A query against an invalid candidate must not return
+        // facts that the profile forbids.
+        let skip_validation =
+            validated.is_some_and(|validated| validated.validated.get().is_some());
+        if !skip_validation {
+            let report = validate::validate(graph, control, work)?;
+            if !report.is_valid() {
+                work.check_exit(control)?;
+                return Err(QueryError::InvalidRequest {
+                    reason: "candidate graph violates the active rule profile",
+                });
+            }
+            // Success only: an invalid report or an interrupted validation leaves the
+            // marker unset, and the next call validates again. The marker is set before
+            // query evaluation, because validation is a property of the graph; a later
+            // evaluation refusal does not make the graph invalid.
+            if let Some(validated) = validated {
+                let _ = validated.validated.set(());
+            }
         }
 
-        let reaches = evaluate_relation(graph, query, control, work, &report)?;
+        let reaches = evaluate_relation(graph, query, control, work)?;
         let mut result = assemble(graph, query, control, work, &reaches)?;
         work.check_exit(control)?;
 
@@ -150,7 +256,6 @@ fn evaluate_relation(
     query: &SourceQuery,
     control: &dyn QueryControl,
     work: &mut Work,
-    _report: &ValidationReport,
 ) -> Result<RelationEvaluation, QueryError> {
     let aggregates = aggregate::aggregate(graph, control, work)?;
     let adjacency = path::Adjacency::build(graph, query.relation, control, work)?;

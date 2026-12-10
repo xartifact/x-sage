@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::net::TcpStream;
 
 use sage_db_kernel::auth::{Capability, Grants};
-use sage_db_kernel::snapshot::{Expectation, Snapshot};
+use sage_db_kernel::snapshot::{Expectation, GraphCache, Snapshot};
 use sage_db_query::{NavigationError, shortest_path};
 use sage_db_store::fs::FileSystem;
 use sage_db_store::handle::Store;
@@ -20,8 +20,9 @@ use sage_db_types::snapshot::SnapshotView;
 use serde::Serialize;
 
 use crate::activation::{
-    Format, JSON, Node, Projection, TEXT, active_slug, decode_component, facts, format, limit,
-    missing, parameter, parts, push, render_error, reserve, snapshot_error, sort, step, wants_text,
+    Format, JSON, Node, Projection, TEXT, active_slug, decode_component, facts_validated, format,
+    limit, missing, parameter, parts, push, render_error, reserve, snapshot_error, sort, step,
+    wants_text,
 };
 use crate::http::{self, Deadline, Failure, Head, Route};
 
@@ -92,9 +93,10 @@ impl EdgeOptions {
     }
 }
 
-pub(crate) fn serve<F: FileSystem>(
-    store: &mut Store<F>,
+pub(crate) fn serve<'a, F: FileSystem>(
+    store: &'a mut Store<F>,
     grants: &Grants<'_>,
+    graph_cache: &'a mut GraphCache,
     head: &Head<'_>,
     socket: &TcpStream,
     control: &Deadline,
@@ -148,8 +150,13 @@ pub(crate) fn serve<F: FileSystem>(
     } else {
         None
     };
-    let snapshot = Snapshot::open(store, Expectation::at(basis.kb_uuid, basis.version), ledger)
-        .map_err(snapshot_error)?;
+    let snapshot = Snapshot::open_cached(
+        store,
+        Expectation::at(basis.kb_uuid, basis.version),
+        ledger,
+        graph_cache,
+    )
+    .map_err(snapshot_error)?;
     if snapshot
         .store()
         .view()
@@ -239,8 +246,8 @@ struct EdgeReply<'a, 'slug> {
     edges: Vec<Hit<'a>>,
 }
 
-fn edge_hits<'a>(
-    snapshot: &impl SnapshotView,
+fn edge_hits<'a, F: FileSystem>(
+    snapshot: &Snapshot<'_, F>,
     graph: &Projection<'a>,
     origin: usize,
     options: &EdgeOptions,
@@ -317,8 +324,8 @@ fn edge_hits<'a>(
     Ok(hits)
 }
 
-fn derive_hits<'a>(
-    snapshot: &impl SnapshotView,
+fn derive_hits<'a, F: FileSystem>(
+    snapshot: &Snapshot<'_, F>,
     graph: &Projection<'a>,
     origin: usize,
     options: &EdgeOptions,
@@ -327,6 +334,7 @@ fn derive_hits<'a>(
     hits: &mut Vec<Hit<'a>>,
 ) -> Result<(), Failure> {
     let profile = snapshot.rules().profile;
+    let validated = snapshot.validated_graph();
     let mut budget = Budget::DEFAULT;
     let selected = active_id(graph.nodes[origin].term.key)?;
     for relation in RelationId::ALL {
@@ -344,8 +352,9 @@ fn derive_hits<'a>(
             if !options.direction.includes(direction) {
                 continue;
             }
-            let answer = facts(
+            let answer = facts_validated(
                 snapshot,
+                validated,
                 active_id(node.term.key)?,
                 relation,
                 &mut budget,

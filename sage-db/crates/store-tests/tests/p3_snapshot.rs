@@ -6,12 +6,9 @@
 //! claims through the `typed` bridge), so a seeded row is byte-identical to what a
 //! writer would persist.
 //!
-//! # What this file does not claim
-//!
-//! Not P3 phase acceptance: there is no query crate, no closure, no proof, no cache
-//! and no network. The base graph is validated by `BaseGraph`'s own construction
-//! rules (duplicate identity, dangling endpoint, self reference), which is **not**
-//! the V1–V7 candidate-validation set — that belongs to `infer`, explicitly later.
+//! These tests cover structural graph admission, including graph reuse across reads
+//! and eviction when the durable root changes. The inference tests exercise rule
+//! validation, closure and proof replay.
 
 // The shared process fixture is a support module: only part of it is used here, and the
 // same file is compiled by other targets that use different parts.
@@ -1003,6 +1000,11 @@ fn an_unfinished_import_session_blocks_the_view() {
     let (_inner, _fs, mut store) = world();
     let mut ledger = AttemptLedger::open(BYTES, ENTRIES, control()).expect("ledger");
 
+    let mut cache = sage_db_kernel::snapshot::GraphCache::default();
+    drop(
+        Snapshot::open_cached(&mut store, Expectation::latest(), &mut ledger, &mut cache).unwrap(),
+    );
+
     // Persist a Prepare-stage session that has NOT set its completion marker.
     let session = ImportSessionRecord {
         import_session_id: "p3-import-session".to_owned(),
@@ -1046,6 +1048,12 @@ fn an_unfinished_import_session_blocks_the_view() {
         Err(SnapshotBuildError::View(SnapshotOpenError::ImportIncomplete)) => {}
         other => panic!("an unfinished import must block the view, got {other:?}"),
     }
+    assert!(matches!(
+        Snapshot::open_cached(&mut store, Expectation::latest(), &mut ledger, &mut cache),
+        Err(SnapshotBuildError::View(
+            SnapshotOpenError::ImportIncomplete
+        ))
+    ));
 }
 
 #[test]
@@ -1197,4 +1205,108 @@ fn snapshot_graph_digest_is_the_canonical_active_projection() {
     );
     assert_eq!(snapshot.graph().terms(), &expected);
     assert_eq!(snapshot.graph().assertion_count(), 0);
+}
+
+#[test]
+fn cached_graph_is_shared_only_for_its_admitted_publication_and_releases_its_credit() {
+    use sage_db_kernel::snapshot::GraphCache;
+    use sage_db_store::lease::LeaseLedger;
+
+    let (_inner, _fs, mut store) = world();
+    let mut cache = GraphCache::default();
+    let mut first = AttemptLedger::open(BYTES, ENTRIES, control()).unwrap();
+    let observer = first.reserve_owned(0).unwrap();
+    let snapshot =
+        Snapshot::open_cached(&mut store, Expectation::latest(), &mut first, &mut cache).unwrap();
+    let basis = snapshot.basis();
+    let graph_pointer = std::ptr::from_ref(snapshot.graph());
+    drop(snapshot);
+    drop(first);
+    let retained = observer.stats().held_bytes;
+    assert!(retained > 0);
+
+    let mut second = AttemptLedger::open(BYTES, ENTRIES, control()).unwrap();
+    let wrong = Expectation::at(basis.kb_uuid, KbVersion::new(basis.version.get() + 1));
+    assert!(Snapshot::open_cached(&mut store, wrong, &mut second, &mut cache).is_err());
+    let snapshot =
+        Snapshot::open_cached(&mut store, Expectation::latest(), &mut second, &mut cache).unwrap();
+    assert_eq!(std::ptr::from_ref(snapshot.graph()), graph_pointer);
+    assert_eq!(snapshot.basis(), basis);
+    assert_eq!(observer.stats().held_bytes, retained);
+    drop(snapshot);
+
+    // A commit is allowed while the reusable graph remains resident.
+    let next = basis.version.get() + 1;
+    let record = term_record(19);
+    let added = term_event(sage_db_format::term::TermEvent::Created, &record);
+    seed(
+        &mut store,
+        &mut second,
+        next,
+        vec![added],
+        vec![RevPair {
+            key: record.key,
+            revision: record.revision,
+        }],
+        vec![fixture::body(19, 1)],
+    );
+    let mut third = AttemptLedger::open(BYTES, ENTRIES, control()).unwrap();
+    let last_observer = third.reserve_owned(0).unwrap();
+    let snapshot =
+        Snapshot::open_cached(&mut store, Expectation::latest(), &mut third, &mut cache).unwrap();
+    assert_eq!(snapshot.basis().version.get(), next);
+    assert!(
+        snapshot
+            .graph()
+            .term(sage_db_types::TermId::new(19))
+            .is_some()
+    );
+    assert_eq!(observer.stats().held_bytes, 0);
+    drop(snapshot);
+    drop(third);
+    assert!(last_observer.stats().held_bytes > 0);
+    drop(cache);
+    assert_eq!(last_observer.stats().live_bytes, 0);
+}
+
+#[test]
+fn equal_snapshot_ids_on_different_manifest_roots_get_separate_graph_leases() {
+    use sage_db_kernel::snapshot::GraphCache;
+    use sage_db_store::lease::LeaseLedger;
+
+    let mut cache = GraphCache::default();
+    let mut publications = Vec::new();
+    let mut holds = Vec::new();
+    for atom in ["first root", "second root"] {
+        let (_inner, _fs, mut store) = world();
+        let mut writer = AttemptLedger::open(BYTES, ENTRIES, control()).unwrap();
+        let mut record = term_record(18);
+        record.atom = atom.to_owned();
+        let event = term_event(sage_db_format::term::TermEvent::Created, &record);
+        seed(
+            &mut store,
+            &mut writer,
+            4,
+            vec![event],
+            vec![RevPair {
+                key: record.key,
+                revision: record.revision,
+            }],
+            vec![fixture::body(18, 1)],
+        );
+        let mut reader = AttemptLedger::open(BYTES, ENTRIES, control()).unwrap();
+        holds.push(reader.reserve_owned(0).unwrap());
+        let manifest = store.view().expect("durable view").basis().manifest_sha256;
+        let snapshot =
+            Snapshot::open_cached(&mut store, Expectation::latest(), &mut reader, &mut cache)
+                .unwrap();
+        publications.push((manifest, snapshot.basis()));
+        assert!(
+            matches!(snapshot.record(record.key,&mut reader),Ok(RecordView::Found(RecordRef::Term(term))) if term.atom == atom)
+        );
+    }
+    assert_ne!(publications[0].0, publications[1].0);
+    assert_eq!(publications[0].1, publications[1].1);
+    assert_eq!(holds[0].stats().held_bytes, 0);
+    assert!(holds[1].stats().held_bytes > 0);
 }

@@ -8,7 +8,9 @@ use sage_db_kernel::catalog::{CatalogError, SlugResolution, SlugScanError, resol
 use sage_db_kernel::snapshot::{Expectation, Snapshot, SnapshotBuildError};
 use sage_db_kernel::term_read::{TermRead, TermReadError, read_term};
 use sage_db_protocol::generated::ErrorCode;
-use sage_db_query::{Answer, FactQuery, FactQueryError, answer_relation};
+use sage_db_query::{
+    Answer, FactQuery, FactQueryError, ValidatedGraph, answer_relation, answer_relation_validated,
+};
 use sage_db_store::fold::FoldedRecord;
 use sage_db_store::fs::FileSystem;
 use sage_db_store::handle::Store;
@@ -726,7 +728,42 @@ pub(crate) fn facts_for_display(
         },
         control,
     )
-    .map_err(|err| match err {
+    .map_err(fact_error)?;
+    subtract_cost(budget, &answer)?;
+    Ok(answer)
+}
+
+/// The same display query against a graph whose semantic validation is already retained.
+///
+/// The caller supplies the wrapper once and may reuse it for many sources; this function
+/// only pays query execution and the normal budget subtraction after the first call.
+pub(crate) fn facts_validated(
+    view: &impl SnapshotView,
+    validated: &ValidatedGraph,
+    source: TermId,
+    relation: RelationId,
+    budget: &mut Budget,
+    control: &Deadline,
+) -> Result<Answer, Failure> {
+    let answer = answer_relation_validated(
+        view,
+        validated,
+        FactQuery {
+            snapshot: view.basis(),
+            source,
+            relation,
+            with_proof: false,
+            budget: *budget,
+        },
+        control,
+    )
+    .map_err(fact_error)?;
+    subtract_cost(budget, &answer)?;
+    Ok(answer)
+}
+
+fn fact_error(error: FactQueryError) -> Failure {
+    match error {
         FactQueryError::Executor(QueryError::BudgetExceeded(_)) => {
             limit("evaluation budget exhausted")
         }
@@ -734,7 +771,11 @@ pub(crate) fn facts_for_display(
             Failure::refused(Refusal::Stopped(stop))
         }
         _ => Failure::internal(),
-    })?;
+    }
+}
+
+/// Charge one completed answer against the request's remaining display budget.
+fn subtract_cost(budget: &mut Budget, answer: &Answer) -> Result<(), Failure> {
     let cost = answer.stats();
     budget.max_steps = budget
         .max_steps
@@ -752,7 +793,7 @@ pub(crate) fn facts_for_display(
         .max_proof_nodes
         .checked_sub(cost.proof_nodes)
         .ok_or_else(Failure::internal)?;
-    Ok(answer)
+    Ok(())
 }
 
 pub(crate) fn step(ledger: &mut dyn SharedLedger) -> Result<(), Failure> {

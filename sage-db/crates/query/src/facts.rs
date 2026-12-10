@@ -38,8 +38,8 @@
 //! mismatch is a refusal: there is no "latest" fallback, because a caller that named a
 //! snapshot is asking about *that* state.
 
-use sage_db_infer::OptimizedExecutor;
 use sage_db_infer::meter::Work;
+use sage_db_infer::{OptimizedExecutor, ValidatedGraph};
 use sage_db_types::budget::Budget;
 use sage_db_types::graph::SnapshotId;
 use sage_db_types::identity::TermId;
@@ -336,6 +336,21 @@ pub(crate) fn solve_with_work<V: SnapshotView + ?Sized>(
     control: &dyn QueryControl,
     work: &mut Work,
 ) -> Result<Answer, FactQueryError> {
+    solve_common(view, None, query, control, work)
+}
+
+/// Execute one fact query against either the raw or the pre-validated graph.
+///
+/// This is the single implementation of the request binding -> executor -> result
+/// rebinding sequence. Both entry points keep the same snapshot binding before and
+/// after execution and the same result ownership; only whole-graph validation differs.
+fn solve_common<V: SnapshotView + ?Sized>(
+    view: &V,
+    validated: Option<&ValidatedGraph>,
+    query: FactQuery,
+    control: &dyn QueryControl,
+    work: &mut Work,
+) -> Result<Answer, FactQueryError> {
     if work.budget() != query.budget {
         // A meter built for a different allowance cannot pay this request honestly.
         return Err(FactQueryError::Executor(QueryError::InvalidRequest {
@@ -356,8 +371,11 @@ pub(crate) fn solve_with_work<V: SnapshotView + ?Sized>(
     // agreed with its basis. It does not, and should not — that obligation belongs to
     // `SourceQuery::check_against` and to the trait contract.)
     let source_query = query.to_source_query(basis);
-    let result =
-        OptimizedExecutor::new().solve_with_work(view.graph(), &source_query, control, work)?;
+    let executor = OptimizedExecutor::new();
+    let result = match validated {
+        Some(validated) => executor.solve_validated(validated, &source_query, control, work)?,
+        None => executor.solve_with_work(view.graph(), &source_query, control, work)?,
+    };
     // The executor echoes the snapshot it computed at. If it ever disagreed with the
     // request we handed it, the rows would belong to a different graph, so refuse
     // rather than return rows under a basis they were not computed at.
@@ -379,6 +397,40 @@ pub fn answer_relation<V: SnapshotView + ?Sized>(
     control: &dyn QueryControl,
 ) -> Result<Answer, FactQueryError> {
     solve(view, query, control)
+}
+
+/// Answer a relation query against a graph whose whole-graph validation already succeeded.
+///
+/// This is [`answer_relation`] with the caller's [`ValidatedGraph`] passed to
+/// [`OptimizedExecutor::solve_validated`]. The wrapper is **lazily validated**: a freshly
+/// admitted graph is unchecked until the first successful validation, which happens
+/// inside that executor call. The wrapper must be the graph of **this** view; object
+/// identity is checked before execution, and then all the ordinary snapshot binding,
+/// result rebinding, row order and error mapping are unchanged.
+///
+/// The same wrapper can be passed to many calls, for many sources and within one
+/// request, so only the first call pays whole-graph validation. Each call still pays
+/// its own query evaluation and budget accounting.
+///
+/// # Errors
+///
+/// As [`answer_relation`], plus [`FactQueryError::Executor`] wrapping
+/// [`QueryError::InvalidRequest`] when `validated` belongs to a different graph object.
+pub fn answer_relation_validated<V: SnapshotView + ?Sized>(
+    view: &V,
+    validated: &ValidatedGraph,
+    query: FactQuery,
+    control: &dyn QueryControl,
+) -> Result<Answer, FactQueryError> {
+    // Object identity, not a snapshot ID hint: comparing only names or snapshot fields
+    // would let a cache entry belonging to a different graph answer here.
+    if !std::ptr::eq(view.graph(), validated.graph()) {
+        return Err(FactQueryError::Executor(QueryError::InvalidRequest {
+            reason: "validated graph is not the graph of this snapshot view",
+        }));
+    }
+    let mut work = Work::new(query.budget);
+    solve_common(view, Some(validated), query, control, &mut work)
 }
 
 /// Answer "is `source relation to` true" from one complete evaluation.

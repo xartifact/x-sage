@@ -48,10 +48,11 @@ pub mod facts;
 pub mod requires;
 
 pub use facts::{
-    Answer, FactAnswer, FactQuery, FactQueryError, SnapshotField, answer_relation, explain_fact,
-    point_fact,
+    Answer, FactAnswer, FactQuery, FactQueryError, SnapshotField, answer_relation,
+    answer_relation_validated, explain_fact, point_fact,
 };
 pub use requires::{RequiresAnswer, RequiresError, requires};
+pub use sage_db_infer::ValidatedGraph;
 
 pub mod navigation;
 pub use navigation::{Endpoint, Navigation, NavigationError, PathStep, shortest_path};

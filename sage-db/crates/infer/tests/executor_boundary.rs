@@ -172,3 +172,62 @@ fn an_empty_graph_still_answers_deterministically() {
     assert!(result.rows.is_empty());
     assert_eq!(Confidence::Confirmed.as_str(), "confirmed");
 }
+
+#[test]
+fn an_identical_declared_snapshot_does_not_certify_a_different_candidate() {
+    use RelationId::DependsOn;
+
+    let build = |cyclic: bool| {
+        let mut builder = Builder::new(RuleProfile::FormalV1);
+        let terms = builder.terms_at(SemanticLayer::L1, 3);
+        builder.edge_c(terms[0], DependsOn, terms[1]);
+        // Equal term and assertion counts, different actual topology.
+        builder.edge_c(
+            terms[1],
+            DependsOn,
+            if cyclic { terms[0] } else { terms[2] },
+        );
+        (builder.build(), terms[0])
+    };
+    let (valid, source) = build(false);
+    let (invalid, _) = build(true);
+    assert_eq!(valid.snapshot(), invalid.snapshot());
+
+    let query = SourceQuery {
+        snapshot: valid.snapshot(),
+        source,
+        relation: DependsOn,
+        with_proof: false,
+        budget: Budget::DEFAULT,
+    };
+    let executor = OptimizedExecutor::new();
+    assert_eq!(
+        executor
+            .solve(&valid, &query, &RunToCompletion)
+            .unwrap()
+            .rows
+            .len(),
+        2
+    );
+    assert!(matches!(
+        executor.solve(&invalid, &query, &RunToCompletion),
+        Err(QueryError::InvalidRequest { .. })
+    ));
+
+    let valid = sage_db_infer::ValidatedGraph::new(valid);
+    let invalid = sage_db_infer::ValidatedGraph::new(invalid);
+    for (input, expected_valid) in [
+        (&valid, true),
+        (&invalid, false),
+        (&invalid, false),
+        (&valid, true),
+    ] {
+        let mut work = sage_db_infer::Work::new(query.budget);
+        let result = executor.solve_validated(input, &query, &RunToCompletion, &mut work);
+        if expected_valid {
+            assert_eq!(result.unwrap().rows.len(), 2);
+        } else {
+            assert!(matches!(result, Err(QueryError::InvalidRequest { .. })));
+        }
+    }
+}

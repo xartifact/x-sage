@@ -19,7 +19,10 @@
 //! transferred once into the view's retained lease. Temporary canonical hash bytes remain
 //! attempt credit and are not transferred. These are reservation claims, not RSS measurements.
 
+use sage_db_infer::ValidatedGraph;
 pub use sage_db_infer::validate::{ValidationReport, Violation};
+
+use sage_db_store::view::ViewBasis;
 
 use sage_db_store::fold::FoldedRecord;
 use sage_db_store::handle::Store;
@@ -256,29 +259,88 @@ fn push_counted<T>(slots: &mut Vec<T>, value: T) -> Result<(), SnapshotBuildErro
     Ok(())
 }
 
-/// A graph plus the one lease that keeps everything it needs admitted.
-struct OwnedGraph {
-    graph: BaseGraph,
+/// One publication's reusable graph: the owned [`ValidatedGraph`] wrapper, the rules
+/// verified from the committed blob, and the lease that keeps the graph's bytes admitted.
+///
+/// This is what a [`GraphCache`] retains and what an uncached view owns inline. It owns the
+/// graph outright, so a recorded validation can never outlive or drift away from the data it
+/// describes, and no identifier minted outside this process is ever accepted as authority
+/// for a graph.
+struct CachedGraph {
+    /// Complete graph identity: KB, version, graph digest and rule set.
+    ///
+    /// Two different on-disk roots can share one `SnapshotId`, so this is never the sole
+    /// cache key — see `basis`.
+    id: SnapshotId,
+    /// The durable root that carried `id`: the KB, the version, and the SHA-256 of the
+    /// CURRENT-named manifest file. Together with `id` this distinguishes alternate roots
+    /// that describe the same graph.
+    basis: ViewBasis,
+    rules: CommittedRules,
+    graph: ValidatedGraph,
     lease: OwnedReservation,
 }
 
-impl OwnedGraph {
-    fn graph(&self) -> &BaseGraph {
-        &self.graph
-    }
-
-    fn retained_bytes(&self) -> u64 {
-        self.lease.bytes()
+impl core::fmt::Debug for CachedGraph {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("CachedGraph")
+            .field("version", &self.id.version)
+            .field("manifest", &self.basis.manifest_sha256)
+            .field("terms", &self.graph.graph().term_count())
+            .field("assertions", &self.graph.graph().assertion_count())
+            .field("retained_bytes", &self.lease.bytes())
+            .finish()
     }
 }
 
-impl core::fmt::Debug for OwnedGraph {
+/// One-entry cache of the graph built for a publication.
+///
+/// A request that lands on the same durable root ([`ViewBasis`]) and the same complete
+/// graph identity ([`SnapshotId`]) as the retained entry reuses the graph, its indices and
+/// its verified rules. Only the borrowed record tables are rebuilt, because those borrow
+/// the store's current fold for this attempt.
+///
+/// Retained memory stays bounded to one graph. A view holds the cache mutably for its whole
+/// lifetime, so no second request can touch the entry while an answer is being rendered; a
+/// miss therefore releases the previous lease before building its replacement, and a rebuild
+/// never holds two graphs at once.
+///
+/// The identity used for the match comes from the store's own retained pin, so a caller
+/// cannot mint a receipt for a graph this process did not build.
+#[derive(Default)]
+pub struct GraphCache {
+    entry: Option<CachedGraph>,
+}
+
+impl core::fmt::Debug for GraphCache {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("OwnedGraph")
-            .field("terms", &self.graph.term_count())
-            .field("assertions", &self.graph.assertion_count())
-            .field("retained_bytes", &self.lease.bytes())
+        f.debug_struct("GraphCache")
+            .field("entry", &self.entry)
             .finish()
+    }
+}
+
+/// Either the graph this view owns or the one a [`GraphCache`] retains beside it.
+///
+/// Both variants hold the graph inline: the production path is serial, so no shared
+/// allocation is needed, and none is made that the ledger could not refuse. The owned
+/// variant makes this enum as large as one graph; that is the price of keeping the
+/// uncached path allocation-free.
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug)]
+enum GraphRef<'a> {
+    /// Built for this view alone.
+    Owned(CachedGraph),
+    /// Borrowed from the caller's cache for this view's lifetime.
+    Cached(&'a CachedGraph),
+}
+
+impl GraphRef<'_> {
+    fn entry(&self) -> &CachedGraph {
+        match self {
+            Self::Owned(entry) => entry,
+            Self::Cached(entry) => entry,
+        }
     }
 }
 
@@ -292,7 +354,10 @@ pub struct Snapshot<'a, F: sage_db_store::fs::FileSystem> {
     basis: SnapshotId,
     rules: CommittedRules,
     records: RecordSlots<'a>,
-    graph: OwnedGraph,
+    /// The graph for this publication, owned here or borrowed from the cache.
+    graph: GraphRef<'a>,
+    /// This view's own reservation for the borrowed record tables.
+    slots_lease: OwnedReservation,
 }
 
 impl<'a, F: sage_db_store::fs::FileSystem> core::fmt::Debug for Snapshot<'a, F> {
@@ -301,6 +366,7 @@ impl<'a, F: sage_db_store::fs::FileSystem> core::fmt::Debug for Snapshot<'a, F> 
             .field("version", &self.basis.version)
             .field("records", &self.records.total())
             .field("graph", &self.graph)
+            .field("slots", &self.slots_lease.bytes())
             .finish()
     }
 }
@@ -351,6 +417,48 @@ impl<'a, F: sage_db_store::fs::FileSystem> Snapshot<'a, F> {
         expectation: Expectation,
         ledger: &mut AttemptLedger<'_>,
     ) -> Result<Self, SnapshotBuildError> {
+        let (basis_view, published) = Self::check(store, expectation, ledger)?;
+        let rules = Self::bind_rules(store, published, ledger)?;
+        // Uncached view: one cold build, owned inline. Nothing is retained between calls.
+        let (records, cold, slot_bytes) = Self::build(store, basis_view, published, rules, ledger)?;
+        let slots_lease = Self::adopt_bytes(ledger, slot_bytes)?;
+        Ok(Self {
+            store,
+            basis: cold.id,
+            rules: cold.rules,
+            records,
+            graph: GraphRef::Owned(cold),
+            slots_lease,
+        })
+    }
+
+    /// Transfer `bytes` this attempt already admitted into a lease that outlives it.
+    fn adopt_bytes(
+        ledger: &mut AttemptLedger<'_>,
+        bytes: u64,
+    ) -> Result<OwnedReservation, SnapshotBuildError> {
+        ledger.adopt_retained(bytes).map_err(|error| {
+            let sage_db_store::lease::TransferError::Untransferred {
+                available_bytes, ..
+            } = error;
+            SnapshotBuildError::View(SnapshotOpenError::TransferShortfall {
+                requested: bytes,
+                available: available_bytes,
+            })
+        })
+    }
+
+    /// Decide which durable publication to serve, refusing anything else.
+    ///
+    /// Returns the publication's [`ViewBasis`] (which carries the CURRENT-named manifest
+    /// digest) and its complete [`SnapshotId`]. Those two values together are the only
+    /// accepted identity of a reusable graph: `SnapshotId` names a graph, while the basis
+    /// names the durable root that carried it, and two roots may share one graph identity.
+    fn check(
+        store: &Store<F>,
+        expectation: Expectation,
+        ledger: &mut AttemptLedger<'_>,
+    ) -> Result<(ViewBasis, SnapshotId), SnapshotBuildError> {
         // 1. One durable publication.
         let (basis_view, published) = {
             let view = store.view().ok_or(SnapshotOpenError::NotDurable)?;
@@ -387,10 +495,19 @@ impl<'a, F: sage_db_store::fs::FileSystem> Snapshot<'a, F> {
             }
             Err(error) => return Err(SnapshotBuildError::Metadata(error)),
         }
+        Ok((basis_view, published))
+    }
 
-        // 3. The committed rules: scalar binding from the retained singleton, then the REAL
-        //    bytes through `read_committed_blob` and the canonical decoder. A profile the
-        //    build believes in is not authority; these bytes are.
+    /// Read and verify the committed rules of this publication.
+    ///
+    /// A profile the build believes in is not authority; the committed bytes are. The
+    /// blob's own reservation is released before returning: only the verified profile and
+    /// digests are kept.
+    fn bind_rules(
+        store: &mut Store<F>,
+        published: SnapshotId,
+        ledger: &mut AttemptLedger<'_>,
+    ) -> Result<CommittedRules, SnapshotBuildError> {
         let commit = store
             .commit_basis(sage_db_types::persist::IdSpace::TermId, ledger)
             .map_err(SnapshotBuildError::Metadata)?;
@@ -414,19 +531,32 @@ impl<'a, F: sage_db_store::fs::FileSystem> Snapshot<'a, F> {
             )),
             rules_ref: Digest::from_bytes(verified.rules_ref),
         };
-
         // The pin and the verified bytes must describe the same configuration.
         if published.rules.digest() != rules.rules_digest
             || published.rules.profile() != rules.profile
         {
             return Err(SnapshotBuildError::RulesBindingMismatch);
         }
-        // The rules blob's own reservation is released here: the verified profile and digests
-        // are copied out, and the bytes are not kept by the view.
         drop(blob);
+        Ok(rules)
+    }
 
+    /// Build the publication's graph from scratch under the caller's ledger.
+    ///
+    /// Returns the borrowed record tables, the graph with its own retained lease, and the
+    /// record-table byte extent the caller still has to adopt. Both the cached and the
+    /// uncached entry points use exactly this one build, so a cold read costs the same on
+    /// either path.
+    fn build(
+        store: &'a Store<F>,
+        basis_view: ViewBasis,
+        published: SnapshotId,
+        rules: CommittedRules,
+        ledger: &mut AttemptLedger<'_>,
+    ) -> Result<(RecordSlots<'a>, CachedGraph, u64), SnapshotBuildError> {
         // Count, admit, allocate, then fill without growth under one immutable publication.
         let records = collect_records(store, ledger)?;
+        let slot_bytes = records.slot_bytes()?;
         let GraphInputs {
             mut terms,
             mut assertions,
@@ -444,29 +574,88 @@ impl<'a, F: sage_db_store::fs::FileSystem> Snapshot<'a, F> {
         }
         let graph = BaseGraph::index_admitted_inputs(published, terms, assertions, ledger)
             .map_err(|error| SnapshotBuildError::View(SnapshotOpenError::Graph(error)))?;
-        let total = records
-            .slot_bytes()?
-            .checked_add(graph.admitted_bound_bytes())
-            .ok_or(SnapshotBuildError::ExtentOverflow)?;
-        let lease = ledger.adopt_retained(total).map_err(|error| {
-            let sage_db_store::lease::TransferError::Untransferred {
-                available_bytes, ..
-            } = error;
-            SnapshotBuildError::View(SnapshotOpenError::TransferShortfall {
-                requested: total,
-                available: available_bytes,
-            })
-        })?;
-
-        Ok(Self {
-            store,
-            basis: graph.snapshot(),
-            rules,
+        let lease = Self::adopt_bytes(ledger, graph.admitted_bound_bytes())?;
+        Ok((
             records,
-            graph: OwnedGraph { graph, lease },
-        })
+            CachedGraph {
+                id: published,
+                basis: basis_view,
+                rules,
+                graph: ValidatedGraph::new(graph),
+                lease,
+            },
+            slot_bytes,
+        ))
     }
 
+    /// Build a view, reusing the graph retained by `cache` when it belongs to the same
+    /// durable publication.
+    ///
+    /// Everything that decides *which* publication is served is re-established on every
+    /// call: the view must be durable, the expectation must match, and no import may be
+    /// unfinished. A cache hit additionally requires **both** the store's own
+    /// [`ViewBasis`] (which includes the CURRENT-named manifest digest) and the complete
+    /// [`SnapshotId`] to equal the entry's; `SnapshotId` alone is not enough because two
+    /// different durable roots can describe the same graph. Only then are the graph, its
+    /// indices, its derived digest and its verified rules reused. Otherwise the full cold
+    /// build runs and replaces the entry.
+    ///
+    /// The retained graph is charged to the attempt that built it and transferred into the
+    /// cache's lease; a hit transfers only this view's record-table extent, so reusing a
+    /// graph never spends a fresh allowance.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub fn open_cached(
+        store: &'a mut Store<F>,
+        expectation: Expectation,
+        ledger: &mut AttemptLedger<'_>,
+        cache: &'a mut GraphCache,
+    ) -> Result<Self, SnapshotBuildError> {
+        let (basis_view, published) = Self::check(store, expectation, ledger)?;
+
+        // The record scan runs on both paths: those borrowed tables are always this view's
+        // own, and only the graph is shared.
+        let hit = cache
+            .entry
+            .as_ref()
+            .is_some_and(|entry| entry.basis == basis_view && entry.id == published);
+        if hit {
+            let records = collect_records(store, ledger)?;
+            let slots_lease = Self::adopt_bytes(ledger, records.slot_bytes()?)?;
+            let entry = cache
+                .entry
+                .as_ref()
+                .ok_or(SnapshotBuildError::CountMismatch)?;
+            return Ok(Self {
+                store,
+                basis: entry.id,
+                rules: entry.rules,
+                records,
+                graph: GraphRef::Cached(entry),
+                slots_lease,
+            });
+        }
+
+        // Miss. Release the stale entry before allocating the replacement: the old root is
+        // no longer current, so keeping its graph reserved would double the peak credit
+        // during a rebuild. Every admission check above already ran.
+        cache.entry = None;
+        let rules = Self::bind_rules(store, published, ledger)?;
+        let (records, cold, slot_bytes) = Self::build(store, basis_view, published, rules, ledger)?;
+        let slots_lease = Self::adopt_bytes(ledger, slot_bytes)?;
+        let basis = cold.id;
+        let rules = cold.rules;
+        Ok(Self {
+            store,
+            basis,
+            rules,
+            records,
+            graph: GraphRef::Cached(cache.entry.insert(cold)),
+            slots_lease,
+        })
+    }
     /// Check graph rules against this exact admitted publication.
     ///
     /// # Errors
@@ -480,10 +669,24 @@ impl<'a, F: sage_db_store::fs::FileSystem> Snapshot<'a, F> {
         sage_db_infer::validate_candidate(self.graph(), budget, control)
     }
 
-    /// Bytes this view keeps reserved for its whole life.
+    /// Bytes this view keeps reserved for its whole life: its share of the graph plus its
+    /// own borrowed record tables.
     #[must_use]
     pub fn retained_bytes(&self) -> u64 {
-        self.graph.retained_bytes()
+        self.graph
+            .entry()
+            .lease
+            .bytes()
+            .saturating_add(self.slots_lease.bytes())
+    }
+
+    /// The graph this view serves, as the cacheable validated wrapper.
+    ///
+    /// The wrapper owns its graph, so validation success recorded on it is bound to
+    /// exactly these bytes and cannot be attached to any other graph.
+    #[must_use]
+    pub fn validated_graph(&self) -> &ValidatedGraph {
+        &self.graph.entry().graph
     }
 
     /// The store this view reads. The borrow is what keeps the version fixed.
@@ -614,7 +817,7 @@ impl<F: sage_db_store::fs::FileSystem> SnapshotView for Snapshot<'_, F> {
     }
 
     fn graph(&self) -> &BaseGraph {
-        self.graph.graph()
+        self.graph.entry().graph.graph()
     }
 
     fn record(

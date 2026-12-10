@@ -9,6 +9,7 @@ use sage_db_kernel::auth::{AuthError, Capability, Grants};
 use sage_db_kernel::claims::{CommandError, InputError};
 use sage_db_kernel::concept::ConceptTextError;
 use sage_db_kernel::concept_intent::MAX_ATOM_UTF16_UNITS;
+use sage_db_kernel::snapshot::GraphCache;
 use sage_db_protocol::generated as wire;
 use sage_db_protocol::ingress::{self, IngressError, IngressLimits};
 use sage_db_protocol::validation::{ValidationError, ValidationLimits, validate_envelope};
@@ -49,6 +50,7 @@ pub(crate) struct Service<'a, F: FileSystem> {
     verifier: CredentialVerifier<'a>,
     random: File,
     source_identity: &'static str,
+    graph_cache: GraphCache,
 }
 
 impl<'a, F: FileSystem> Service<'a, F> {
@@ -63,6 +65,7 @@ impl<'a, F: FileSystem> Service<'a, F> {
             verifier,
             random,
             source_identity,
+            graph_cache: GraphCache::default(),
         }
     }
 
@@ -167,6 +170,7 @@ impl<'a, F: FileSystem> Service<'a, F> {
                 return crate::legacy_query::serve(
                     &mut self.store,
                     &grants,
+                    &mut self.graph_cache,
                     &exchange.head,
                     exchange.stream,
                     exchange.deadline,
@@ -320,6 +324,7 @@ impl<'a, F: FileSystem> Service<'a, F> {
                 crate::db_graph::serve(
                     &mut self.store,
                     &grants,
+                    &mut self.graph_cache,
                     exchange.stream,
                     exchange.deadline,
                     ledger,

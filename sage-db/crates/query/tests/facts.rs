@@ -1185,3 +1185,31 @@ fn an_unknown_target_is_a_typed_error_for_point_and_explain() {
         );
     }
 }
+
+#[test]
+fn relation_query_rejects_a_validation_handle_from_a_different_graph_with_the_same_id() {
+    let id = snapshot_id(7);
+    let terms = [(1, L1), (2, L1), (3, L1)];
+    let view = HandView::build(
+        id,
+        &terms,
+        &[(1, RelationId::DependsOn, 2, Confidence::Confirmed)],
+    );
+    let other = HandView::build(
+        id,
+        &terms,
+        &[(1, RelationId::DependsOn, 3, Confidence::Confirmed)],
+    );
+    let different = sage_db_infer::ValidatedGraph::new(other.graph);
+    let query = query_for(id, 1, RelationId::DependsOn, true);
+    let result = sage_db_query::facts::answer_relation_validated(
+        &view,
+        &different,
+        query,
+        &sage_db_types::query::RunToCompletion,
+    );
+    assert!(matches!(
+        result,
+        Err(FactQueryError::Executor(QueryError::InvalidRequest { .. }))
+    ));
+}

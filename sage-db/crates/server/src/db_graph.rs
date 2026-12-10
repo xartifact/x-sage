@@ -3,7 +3,7 @@
 use std::net::TcpStream;
 
 use sage_db_kernel::auth::{Capability, Grants};
-use sage_db_kernel::snapshot::{Expectation, Snapshot};
+use sage_db_kernel::snapshot::{Expectation, GraphCache, Snapshot};
 use sage_db_store::fs::FileSystem;
 use sage_db_store::handle::Store;
 use sage_db_store::lease::AttemptLedger;
@@ -62,9 +62,10 @@ struct Reply<'a> {
     assertions: Vec<Assertion<'a>>,
 }
 
-pub(crate) fn serve<F: FileSystem>(
-    store: &mut Store<F>,
+pub(crate) fn serve<'a, F: FileSystem>(
+    store: &'a mut Store<F>,
     grants: &Grants<'_>,
+    graph_cache: &'a mut GraphCache,
     socket: &TcpStream,
     control: &Deadline,
     ledger: &mut AttemptLedger<'_>,
@@ -78,8 +79,13 @@ pub(crate) fn serve<F: FileSystem>(
     else {
         return Err(Failure::unavailable("no complete readable publication"));
     };
-    let snapshot = Snapshot::open(store, Expectation::at(basis.kb_uuid, basis.version), ledger)
-        .map_err(snapshot_error)?;
+    let snapshot = Snapshot::open_cached(
+        store,
+        Expectation::at(basis.kb_uuid, basis.version),
+        ledger,
+        graph_cache,
+    )
+    .map_err(snapshot_error)?;
     if snapshot
         .store()
         .view()
