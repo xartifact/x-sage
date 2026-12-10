@@ -30,6 +30,7 @@ import { useGraphData } from "./useGraphData";
 import ConceptGraph from "./ConceptGraph";
 import FilterControls from "./FilterControls";
 import DetailPanel from "./DetailPanel";
+import ConceptBody from "./ConceptBody";
 import Workbench from "./Workbench";
 import { ApiError, api, fetchBuildIdentity, type BuildIdentity } from "./api";
 import { browseGraph, countDomains, domainName } from "./graph-browser";
@@ -293,7 +294,7 @@ function Workspace({
   editing: boolean;
   setEditing: (value: boolean) => void;
 }) {
-  const { data, loading, error, reload, updated } = useGraphData(kb, readToken);
+  const { data, version, loading, error, reload, updated } = useGraphData(kb, readToken);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [editId, setEditId] = useState<string | undefined>();
   const [query, setQuery] = useState("");
@@ -671,7 +672,10 @@ function Workspace({
                 onClose={closeDetail}
                 onSelect={select}
                 onEdit={edit}
-              />
+              >
+                <ConceptBody key={JSON.stringify([selected.id, version])}
+                  kb={kb} slug={selected.id} token={readToken} />
+              </DetailPanel>
             ) : (
               <section aria-label="概念详情" className="sage-inspector-empty">
                 <div className="sage-pane-heading"><PanelRight aria-hidden="true" /><h3>概念详情</h3></div>

@@ -31,6 +31,7 @@ use sage_db_types::persist::IdSpace;
 use serde::Serialize;
 use wire::{CommitPayload, Envelope, ErrorCode, ReviewPayload, SubmitPayload};
 
+use crate::activation::PublicationBasis;
 use crate::http::{self, Deadline, Failure, Head, Route};
 
 const INGRESS_LIMITS: IngressLimits =
@@ -160,6 +161,7 @@ impl<'a, F: FileSystem> Service<'a, F> {
                 return crate::activation::serve(
                     &mut self.store,
                     &grants,
+                    &mut self.graph_cache,
                     &exchange.head,
                     exchange.stream,
                     exchange.deadline,
@@ -191,6 +193,7 @@ impl<'a, F: FileSystem> Service<'a, F> {
                 return crate::graph_viz::serve(
                     &mut self.store,
                     &grants,
+                    &mut self.graph_cache,
                     &exchange.head,
                     exchange.stream,
                     exchange.deadline,
@@ -293,6 +296,7 @@ impl<'a, F: FileSystem> Service<'a, F> {
                         max_atom_bytes: u64::from(MAX_ATOM_BYTES),
                         max_atom_utf16_units: Some(MAX_ATOM_UTF16_UNITS as u64),
                     },
+                    basis: PublicationBasis::new(basis.basis),
                 };
                 exchange.send(&reply, ledger);
             }
@@ -572,6 +576,7 @@ struct HandshakeReply<'a> {
     source_identity: &'static str,
     capabilities: &'a [&'static str],
     limits: wire::Limits,
+    basis: PublicationBasis,
 }
 
 #[derive(Serialize)]
@@ -899,5 +904,41 @@ pub(crate) fn kernel_error(error: CommandError) -> Failure {
             Failure::refused(refusal)
         }
         _ => Failure::internal(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The handshake is the cheap basis a caller may hold a copy against, so it must
+    /// spell the publication in the same camelCase fields every read response uses.
+    #[test]
+    fn handshake_reply_names_the_publication_it_was_read_on() {
+        const SOURCE_IDENTITY: &str =
+            "0000000000000000000000000000000000000000000000000000000000000000";
+        let capabilities = ["read"];
+        let reply = HandshakeReply {
+            profile: "legacy-v1",
+            source_identity: SOURCE_IDENTITY,
+            capabilities: &capabilities,
+            limits: wire::Limits {
+                max_payload_bytes: 1,
+                max_refs: 2,
+                max_atom_bytes: 3,
+                max_atom_utf16_units: None,
+            },
+            basis: PublicationBasis::new(sage_db_store::view::ViewBasis {
+                kb_uuid: sage_db_types::identity::KbUuid::from_bytes([0x77; 16]),
+                version: sage_db_types::identity::KbVersion::new(9),
+                manifest_sha256: [0xab; 32],
+            }),
+        };
+        let json = serde_json::to_value(&reply).expect("handshake reply serializes");
+        assert_eq!(json["profile"], "legacy-v1");
+        assert_eq!(json["capabilities"], serde_json::json!(["read"]));
+        assert_eq!(json["basis"]["kbUuid"], "7".repeat(32));
+        assert_eq!(json["basis"]["version"], "9");
+        assert_eq!(json["basis"]["manifestSha256"], "ab".repeat(32));
     }
 }

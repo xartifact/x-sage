@@ -5,11 +5,11 @@ use std::net::TcpStream;
 
 use sage_db_kernel::auth::{Capability, Grants};
 use sage_db_kernel::catalog::{CatalogError, SlugResolution, SlugScanError, resolve_term_slug};
-use sage_db_kernel::snapshot::{Expectation, Snapshot, SnapshotBuildError};
+use sage_db_kernel::snapshot::{Expectation, GraphCache, Snapshot, SnapshotBuildError};
 use sage_db_kernel::term_read::{TermRead, TermReadError, read_term};
 use sage_db_protocol::generated::ErrorCode;
 use sage_db_query::{
-    Answer, FactQuery, FactQueryError, ValidatedGraph, answer_relation, answer_relation_validated,
+    Answer, FactQuery, FactQueryError, ValidatedGraph, answer_relation_validated, validate_view,
 };
 use sage_db_store::fold::FoldedRecord;
 use sage_db_store::fs::FileSystem;
@@ -24,7 +24,7 @@ use sage_db_types::framing::Refusal;
 use sage_db_types::identity::TermId;
 use sage_db_types::ledger::SharedLedger;
 use sage_db_types::persist::{AssertionRecordFull, RecordKey, TermRecord, TermSource};
-use sage_db_types::query::QueryError;
+use sage_db_types::query::{ExecStats, QueryError};
 use sage_db_types::relation::RelationId;
 use sage_db_types::snapshot::{SnapshotOpenError, SnapshotView};
 use serde::{Serialize, Serializer};
@@ -82,6 +82,18 @@ pub(crate) fn wants_text(head: &Head<'_>) -> bool {
     format(head) != Format::Json || parameter(parts(head).1, "format") == Some("manifest")
 }
 
+/// Whether the request asked for the basis-carrying publication envelope.
+///
+/// `publication=true` never changes what an ordinary request returns; it only
+/// wraps the same canonical JSON projection with the pinned publication basis.
+pub(crate) fn publication(head: &Head<'_>) -> bool {
+    is_publication(parts(head).1)
+}
+
+fn is_publication(query: &str) -> bool {
+    parameter(query, "publication") == Some("true")
+}
+
 #[derive(Clone, Copy)]
 enum Strategy {
     Exploration,
@@ -114,7 +126,33 @@ struct Options<'a> {
     format: Format,
     kb: Option<&'a str>,
     strategy: Option<Strategy>,
-    depth: u32,
+    depth: u64,
+}
+
+/// The largest depth a JavaScript `Number` can carry exactly.
+///
+/// Only the `publication=true` metadata projection accepts the public Bun
+/// contract's larger depths; the traversal stops as soon as the frontier empties,
+/// so this bound is a representability limit, not a work limit.
+const MAX_PUBLICATION_DEPTH: u64 = 9_007_199_254_740_991;
+
+fn parse_depth(value: &str, publication: bool) -> Result<u64, Failure> {
+    let maximum = if publication {
+        MAX_PUBLICATION_DEPTH
+    } else {
+        u64::from(MAX_DEPTH)
+    };
+    value
+        .parse::<u64>()
+        .ok()
+        .filter(|depth| (1..=maximum).contains(depth))
+        .ok_or_else(|| {
+            Failure::bad(if publication {
+                "activation depth must be a positive JS-safe integer"
+            } else {
+                "activation depth must be in 1..=64"
+            })
+        })
 }
 
 fn options<'a>(head: &'a Head<'_>) -> Result<Options<'a>, Failure> {
@@ -134,11 +172,7 @@ fn options<'a>(head: &'a Head<'_>) -> Result<Options<'a>, Failure> {
                 1
             }
         }
-        Some(value) => value
-            .parse::<u32>()
-            .ok()
-            .filter(|depth| (1..=MAX_DEPTH).contains(depth))
-            .ok_or_else(|| Failure::bad("activation depth must be in 1..=64"))?,
+        Some(value) => parse_depth(value, publication(head))?,
     };
     Ok(Options {
         format: format(head),
@@ -193,9 +227,10 @@ fn hex_digit(byte: u8) -> Option<u8> {
     }
 }
 
-pub(crate) fn serve<F: FileSystem>(
-    store: &mut Store<F>,
+pub(crate) fn serve<'a, F: FileSystem>(
+    store: &'a mut Store<F>,
     grants: &Grants<'_>,
+    graph_cache: &'a mut GraphCache,
     head: &Head<'_>,
     socket: &TcpStream,
     control: &Deadline,
@@ -215,6 +250,17 @@ pub(crate) fn serve<F: FileSystem>(
         missing(socket, slug, wants_text(head));
         return Ok(());
     };
+    if publication(head) {
+        return serve_publication(
+            store,
+            graph_cache,
+            (key, basis),
+            &options,
+            socket,
+            control,
+            ledger,
+        );
+    }
     let TermRead::Found { record, body } =
         read_term(store, grants, key, http::MAX_BODY as u64, ledger).map_err(term_error)?
     else {
@@ -227,8 +273,15 @@ pub(crate) fn serve<F: FileSystem>(
         return Err(Failure::internal());
     };
     let body = std::str::from_utf8(body.as_bytes()).map_err(|_| Failure::internal())?;
-    let snapshot = Snapshot::open(store, Expectation::at(basis.kb_uuid, basis.version), ledger)
-        .map_err(snapshot_error)?;
+    // The graph and its semantic validation are reused from the previous read of the
+    // same publication; only this request's record tables are rebuilt.
+    let snapshot = Snapshot::open_cached(
+        store,
+        Expectation::at(basis.kb_uuid, basis.version),
+        ledger,
+        graph_cache,
+    )
+    .map_err(snapshot_error)?;
     if snapshot
         .store()
         .view()
@@ -252,18 +305,7 @@ pub(crate) fn serve<F: FileSystem>(
         .map_err(render_error);
     }
 
-    let mut query_budget = Budget::DEFAULT;
-    if options.strategy.is_some() {
-        for from in 0..graph.nodes.len() {
-            graph.evaluate(&snapshot, from, &mut query_budget, control, ledger)?;
-        }
-    }
-    let visited = graph.visit(origin, &options, ledger)?;
-    if options.strategy.is_none() {
-        for &from in &visited {
-            graph.evaluate(&snapshot, from, &mut query_budget, control, ledger)?;
-        }
-    }
+    let visited = activity_traversal(&mut graph, &snapshot, origin, &options, control, ledger)?;
     let mut markdown_buffer = [0; http::MAX_RESPONSE];
     let markdown = if options.format == Format::Json {
         let raw = http::render(&mut markdown_buffer, ledger, |out| {
@@ -274,7 +316,17 @@ pub(crate) fn serve<F: FileSystem>(
     } else {
         None
     };
-    let dto = graph.response(origin, &visited, body, markdown, &options, ledger)?;
+    let dto = graph.response(
+        origin,
+        &visited,
+        Presentation {
+            molecule: Some(body),
+            markdown,
+            document: None,
+        },
+        &options,
+        ledger,
+    )?;
     http::respond_with(socket, "200 OK", mime, control, ledger, |out| {
         if options.format == Format::Json {
             serde_json::to_writer(out, &dto).map_err(io::Error::from)
@@ -283,6 +335,111 @@ pub(crate) fn serve<F: FileSystem>(
         }
     })
     .map_err(render_error)
+}
+
+/// The canonical strategy traversal shared by the ordinary activation reply and
+/// its `publication=true` metadata projection.
+///
+/// Kept in one place so both forms activate the identical subgraph: a strategy
+/// pre-evaluates every vertex, a plain request evaluates only the visited set.
+///
+/// Both forms are scoped to the origin's undirected authored component. R1, R2 and R3
+/// combine authored assertions without inventing an endpoint, so nothing outside that
+/// component can appear in the reply, be expanded through, or be a prerequisite of
+/// anything that can. Evaluating those sources would spend the request's evaluation
+/// allowance on rows no caller can observe.
+fn activity_traversal(
+    graph: &mut Projection<'_>,
+    snapshot: &impl ValidatedView,
+    origin: usize,
+    options: &Options<'_>,
+    control: &Deadline,
+    ledger: &mut dyn SharedLedger,
+) -> Result<Vec<usize>, Failure> {
+    let mut query_budget = Budget::DEFAULT;
+    validation_pass(snapshot, &mut query_budget, control)?;
+    // A strategy evaluates every vertex, so it needs the component scope to leave other
+    // components alone. A plain request evaluates only what it visits, which is already
+    // inside that component, so it pays for no scope at all.
+    let scope = if options.strategy.is_some() {
+        Some(graph.component(origin, ledger)?)
+    } else {
+        None
+    };
+    if options.strategy.is_some() {
+        for from in 0..graph.nodes.len() {
+            graph.evaluate(
+                snapshot,
+                from,
+                scope.as_deref(),
+                &mut query_budget,
+                control,
+                ledger,
+            )?;
+        }
+    }
+    let visited = graph.visit(origin, options, ledger)?;
+    if options.strategy.is_none() {
+        for &from in &visited {
+            graph.evaluate(
+                snapshot,
+                from,
+                scope.as_deref(),
+                &mut query_budget,
+                control,
+                ledger,
+            )?;
+        }
+    }
+    Ok(visited)
+}
+
+/// The `publication=true` activation projection: metadata and facts only.
+///
+/// No body or document blob is read, so `molecule` and `markdown` are absent.
+/// The consumer checks `basis`, merges the body from its own authorized frame
+/// and keeps every other field of the normal activation projection. `document`
+/// carries the whole authored outgoing neighbourhood in declaration order.
+fn serve_publication<'a, F: FileSystem>(
+    store: &'a mut Store<F>,
+    graph_cache: &'a mut GraphCache,
+    (key, basis): (RecordKey, ViewBasis),
+    options: &Options<'_>,
+    socket: &TcpStream,
+    control: &Deadline,
+    ledger: &mut AttemptLedger<'_>,
+) -> Result<(), Failure> {
+    let snapshot = Snapshot::open_cached(
+        store,
+        Expectation::at(basis.kb_uuid, basis.version),
+        ledger,
+        graph_cache,
+    )
+    .map_err(snapshot_error)?;
+    if snapshot
+        .store()
+        .view()
+        .is_none_or(|view| view.basis() != basis)
+    {
+        return Err(Failure::internal());
+    }
+    let mut graph = Projection::collect(&snapshot, ledger)?;
+    graph.check_kb(options.kb)?;
+    let origin = graph.index(key, ledger)?;
+    let visited = activity_traversal(&mut graph, &snapshot, origin, options, control, ledger)?;
+    let document = graph.document(origin, ledger)?;
+    let value = graph.response(
+        origin,
+        &visited,
+        Presentation {
+            molecule: None,
+            markdown: None,
+            document: Some(document),
+        },
+        options,
+        ledger,
+    )?;
+    respond_publication(socket, basis, &value, control, ledger)
 }
 
 /// Serialize the database record without constructing the product document or a graph.
@@ -632,6 +789,59 @@ pub(crate) fn serve_body<F: FileSystem>(
     .map_err(render_error)
 }
 
+/// The publication a basis-carrying reply was read on, in the wire spelling every
+/// read response and the handshake share.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PublicationBasis {
+    kb_uuid: Decimal<sage_db_types::identity::KbUuid>,
+    version: Decimal<u64>,
+    manifest_sha256: Digest,
+}
+
+impl PublicationBasis {
+    pub(crate) fn new(basis: ViewBasis) -> Self {
+        Self {
+            kb_uuid: Decimal(basis.kb_uuid),
+            version: Decimal(basis.version.get()),
+            manifest_sha256: Digest(basis.manifest_sha256),
+        }
+    }
+}
+
+/// `{basis, value}` where `value` is the unchanged canonical JSON projection.
+#[derive(Serialize)]
+pub(crate) struct Publication<'a, T> {
+    basis: PublicationBasis,
+    value: &'a T,
+}
+
+/// Render one publication envelope over the 512 KiB batch scratch extent.
+///
+/// The wrapped projection may be larger than the single-record reply extent, so
+/// the caller's already-admitted batch buffer is reused instead of the default
+/// 128 KiB scratch array. Admission, deadline and render refusal stay the same.
+pub(crate) fn respond_publication(
+    socket: &TcpStream,
+    basis: ViewBasis,
+    value: &impl Serialize,
+    control: &Deadline,
+    ledger: &mut AttemptLedger<'_>,
+) -> Result<(), Failure> {
+    let mut buffer = http::batch_response_buffer(ledger)?;
+    http::respond_prepaid(socket, JSON, &mut buffer, control, ledger, |out| {
+        serde_json::to_writer(
+            out,
+            &Publication {
+                basis: PublicationBasis::new(basis),
+                value,
+            },
+        )
+        .map_err(io::Error::from)
+    })
+    .map_err(render_error)
+}
+
 pub(crate) fn missing(socket: &TcpStream, slug: &str, text: bool) {
     let failure = Failure::new(
         "404 Not Found",
@@ -699,26 +909,57 @@ pub(crate) fn render_error(error: io::Error) -> Failure {
     }
 }
 
-pub(crate) fn facts(
-    view: &impl SnapshotView,
-    source: TermId,
-    relation: RelationId,
-    budget: &mut Budget,
-    control: &Deadline,
-) -> Result<Answer, Failure> {
-    facts_for_display(view, source, relation, false, budget, control)
+/// A snapshot view together with the whole-graph validation retained for its graph.
+///
+/// Every source query in one request reads the same publication, so the validation pass
+/// belongs to the pair, not to the query. Making the pair a single value is what stops a
+/// caller from pairing a view with a validation recorded on some other graph: the
+/// implementation owns both, and the query layer still checks object identity before it
+/// answers.
+pub(crate) trait ValidatedView {
+    /// The immutable view the rows are computed at.
+    type View: SnapshotView;
+    /// That view.
+    fn view(&self) -> &Self::View;
+    /// The validation retained for exactly that view's graph.
+    fn validated(&self) -> &ValidatedGraph;
 }
 
-pub(crate) fn facts_for_display(
-    view: &impl SnapshotView,
+impl<F: FileSystem> ValidatedView for Snapshot<'_, F> {
+    type View = Self;
+
+    fn view(&self) -> &Self::View {
+        self
+    }
+
+    fn validated(&self) -> &ValidatedGraph {
+        self.validated_graph()
+    }
+}
+
+/// One display query, against a graph whose semantic validation is already retained.
+///
+/// There is deliberately no uncached sibling: whole-graph validation is a property of
+/// the publication, not of the source being displayed, so every caller in this crate
+/// holds the [`ValidatedGraph`] of the view it is reading and pays that pass at most
+/// once per publication. A route that asked the same question through
+/// `answer_relation` would re-validate the entire candidate graph for every source it
+/// displays, which is what turned a 192-term chain fixture into a budget refusal.
+///
+/// The caller supplies the wrapper once and may reuse it for many sources; this function
+/// only pays query execution and the normal budget subtraction after the first call.
+pub(crate) fn facts_validated(
+    publication: &impl ValidatedView,
     source: TermId,
     relation: RelationId,
     with_proof: bool,
     budget: &mut Budget,
     control: &Deadline,
 ) -> Result<Answer, Failure> {
-    let answer = answer_relation(
+    let view = publication.view();
+    let answer = answer_relation_validated(
         view,
+        publication.validated(),
         FactQuery {
             snapshot: view.basis(),
             source,
@@ -729,37 +970,33 @@ pub(crate) fn facts_for_display(
         control,
     )
     .map_err(fact_error)?;
-    subtract_cost(budget, &answer)?;
+    subtract_cost(budget, answer.stats())?;
     Ok(answer)
 }
 
-/// The same display query against a graph whose semantic validation is already retained.
+/// Establish that this request's publication satisfies the active rule profile.
 ///
-/// The caller supplies the wrapper once and may reuse it for many sources; this function
-/// only pays query execution and the normal budget subtraction after the first call.
-pub(crate) fn facts_validated(
-    view: &impl SnapshotView,
-    validated: &ValidatedGraph,
-    source: TermId,
-    relation: RelationId,
+/// Whole-graph validation normally happens inside evaluation, so a projection that skips
+/// sources — or skips all of them — could otherwise answer from a publication nobody
+/// checked. This runs that pass directly, on the same graph and the same allowance, and
+/// debits its real cost.
+///
+/// It is not extra work: a request that evaluates anything records the pass on its first
+/// solve, so calling this first only moves the same charge earlier. A publication whose
+/// pass is already retained by the service cache costs nothing here.
+pub(crate) fn validation_pass(
+    publication: &impl ValidatedView,
     budget: &mut Budget,
     control: &Deadline,
-) -> Result<Answer, Failure> {
-    let answer = answer_relation_validated(
-        view,
-        validated,
-        FactQuery {
-            snapshot: view.basis(),
-            source,
-            relation,
-            with_proof: false,
-            budget: *budget,
-        },
+) -> Result<(), Failure> {
+    let stats = validate_view(
+        publication.view(),
+        publication.validated(),
+        *budget,
         control,
     )
     .map_err(fact_error)?;
-    subtract_cost(budget, &answer)?;
-    Ok(answer)
+    subtract_cost(budget, stats)
 }
 
 fn fact_error(error: FactQueryError) -> Failure {
@@ -775,8 +1012,7 @@ fn fact_error(error: FactQueryError) -> Failure {
 }
 
 /// Charge one completed answer against the request's remaining display budget.
-fn subtract_cost(budget: &mut Budget, answer: &Answer) -> Result<(), Failure> {
-    let cost = answer.stats();
+fn subtract_cost(budget: &mut Budget, cost: ExecStats) -> Result<(), Failure> {
     budget.max_steps = budget
         .max_steps
         .checked_sub(cost.steps)
@@ -1006,6 +1242,62 @@ impl<'a> Projection<'a> {
         &self.edges[self.nodes[from].outgoing.clone()]
     }
 
+    /// Which vertices can share a fact with `origin`.
+    ///
+    /// R1 (composition), R2 (symmetry) and R3 (definition implies dependency) all
+    /// combine authored assertions and never invent an endpoint, so every derived row
+    /// joins two terms of one *undirected authored* component. A term outside
+    /// `origin`'s component therefore reaches nothing it can reach, and nothing it can
+    /// reach lies outside it.
+    ///
+    /// This is a scope, not an inference: it reads authored adjacency only and never
+    /// decides whether a fact holds. Callers use it to avoid evaluating sources whose
+    /// contribution is provably confined to another component.
+    pub(crate) fn component(
+        &self,
+        origin: usize,
+        ledger: &mut dyn SharedLedger,
+    ) -> Result<Vec<bool>, Failure> {
+        // Union-find over the authored assertions, without a second adjacency index.
+        let mut parent: Vec<usize> = reserve(self.nodes.len(), ledger)?;
+        for at in 0..self.nodes.len() {
+            push(&mut parent, at, ledger)?;
+        }
+        for link in &self.edges {
+            step(ledger)?;
+            let mut left = link.from;
+            while parent[left] != left {
+                step(ledger)?;
+                parent[left] = parent[parent[left]];
+                left = parent[left];
+            }
+            let mut right = link.target;
+            while parent[right] != right {
+                step(ledger)?;
+                parent[right] = parent[parent[right]];
+                right = parent[right];
+            }
+            if left != right {
+                parent[right] = left;
+            }
+        }
+        let mut root = origin;
+        while parent[root] != root {
+            step(ledger)?;
+            root = parent[root];
+        }
+        let mut inside: Vec<bool> = reserve(self.nodes.len(), ledger)?;
+        for at in 0..self.nodes.len() {
+            let mut probe = at;
+            while parent[probe] != probe {
+                step(ledger)?;
+                probe = parent[probe];
+            }
+            push(&mut inside, probe == root, ledger)?;
+        }
+        Ok(inside)
+    }
+
     pub(crate) fn index(
         &self,
         key: RecordKey,
@@ -1020,18 +1312,42 @@ impl<'a> Projection<'a> {
         Err(Failure::internal())
     }
 
-    fn evaluate<F: FileSystem>(
+    fn evaluate(
         &mut self,
-        snapshot: &Snapshot<'_, F>,
+        publication: &impl ValidatedView,
         from: usize,
+        scope: Option<&[bool]>,
         budget: &mut Budget,
         control: &Deadline,
         ledger: &mut dyn SharedLedger,
     ) -> Result<(), Failure> {
+        // Transitive closure and the definition implication only seed facts from
+        // an outgoing assertion. A vertex with no outgoing row cannot contribute
+        // any depends-on fact, so evaluating it would only spend budget on a
+        // question whose answer is an empty row set. Leaving `requires` empty is
+        // exactly what an empty answer produces.
+        //
+        // The same holds for a vertex outside the activation's authored component:
+        // no derived row can join it to anything this request can display or expand
+        // through, so its prerequisite set is never read.
+        if scope.is_some_and(|inside| !inside[from]) || self.outgoing(from).is_empty() {
+            self.nodes[from].requires = Vec::new();
+            self.nodes[from].direct_count = 0;
+            return Ok(());
+        }
         let source = TermId::new(
             u32::try_from(self.nodes[from].term.key.id()).map_err(|_| Failure::internal())?,
         );
-        let answer = facts(snapshot, source, RelationId::DependsOn, budget, control)?;
+        // Every source in this request reads the same publication, so the whole-graph
+        // validation pass is shared: only the first solve pays it.
+        let answer = facts_validated(
+            publication,
+            source,
+            RelationId::DependsOn,
+            false,
+            budget,
+            control,
+        )?;
 
         // The engine supplies the exact membership set. This walk only
         // orders those members using the legacy display's authored-first BFS.
@@ -1188,8 +1504,7 @@ impl<'a> Projection<'a> {
         &self,
         origin: usize,
         order: &[usize],
-        body: &'b str,
-        markdown: Option<&'b str>,
+        presentation: Presentation<'a, 'b>,
         options: &Options<'_>,
         ledger: &mut dyn SharedLedger,
     ) -> Result<Activation<'a, 'b>, Failure> {
@@ -1219,12 +1534,20 @@ impl<'a> Projection<'a> {
         }
         let primary = self.summary(origin, ledger)?;
         let term = self.nodes[origin].term;
+        let Presentation {
+            molecule,
+            markdown,
+            document,
+        } = presentation;
         Ok(Activation {
             concept: &term.slug,
             strategy: options.strategy.map(Strategy::name),
             depth: options.depth,
-            molecule: body
-                .trim_matches(|ch: char| ch == '\u{feff}' || ch != '\u{85}' && ch.is_whitespace()),
+            molecule: molecule.map(|body| {
+                body.trim_matches(|ch: char| {
+                    ch == '\u{feff}' || ch != '\u{85}' && ch.is_whitespace()
+                })
+            }),
             triggers: &term.triggers,
             node: primary.node,
             direct_edges,
@@ -1233,8 +1556,102 @@ impl<'a> Projection<'a> {
             neighbors,
             visited,
             markdown,
+            document,
         })
     }
+
+    /// All authored outgoing rows of `origin`, in declaration order.
+    ///
+    /// This deliberately covers the whole authored neighbourhood, not only the
+    /// visited strategy subgraph, so a publication consumer can rebuild the exact
+    /// concept Markdown without another complete graph read.
+    fn document(
+        &self,
+        origin: usize,
+        ledger: &mut dyn SharedLedger,
+    ) -> Result<Document<'a>, Failure> {
+        let outgoing = self.outgoing(origin);
+        let mut edges = reserve(outgoing.len(), ledger)?;
+        for row in outgoing {
+            push(
+                &mut edges,
+                DocumentEdge {
+                    kind: row.record.relation.as_str(),
+                    target: self.nodes[row.target].term.slug.as_str(),
+                    confidence: row.record.confidence.as_str(),
+                },
+                ledger,
+            )?;
+        }
+        Ok(Document {
+            source: source_label(self.nodes[origin].term.source),
+            edges,
+        })
+    }
+}
+
+#[cfg(test)]
+impl<'a> Projection<'a> {
+    /// The projection `collect` would build from `terms` and `assertions`, without a Store.
+    ///
+    /// Test-only: it applies the same two orders `collect` applies (terms by
+    /// layer/file order/id, assertions by subject/declaration order/key) so a test can
+    /// drive the projection loops over records it authored itself.
+    pub(crate) fn fixture(terms: &'a [TermRecord], assertions: &'a [AssertionRecordFull]) -> Self {
+        let mut nodes: Vec<Vertex<'a>> = terms
+            .iter()
+            .map(|term| Vertex {
+                term,
+                requires: Vec::new(),
+                direct_count: 0,
+                outgoing: 0..0,
+            })
+            .collect();
+        let slot = |key: RecordKey, nodes: &[Vertex<'a>]| {
+            nodes
+                .iter()
+                .position(|node| node.term.key == key)
+                .expect("fixture endpoint is a projected term")
+        };
+        let mut edges: Vec<Link<'a>> = assertions
+            .iter()
+            .map(|record| Link {
+                record,
+                from: slot(record.from, &nodes),
+                target: slot(record.target, &nodes),
+            })
+            .collect();
+        edges.sort_by_key(|edge| {
+            (
+                edge.from,
+                edge.record.declaration_order,
+                edge.record.key.id(),
+            )
+        });
+        let mut consumed = 0;
+        for (index, node) in nodes.iter_mut().enumerate() {
+            let start = consumed;
+            while edges.get(consumed).is_some_and(|edge| edge.from == index) {
+                consumed += 1;
+            }
+            node.outgoing = start..consumed;
+        }
+        Self {
+            nodes,
+            edges,
+            kb_slug: Some("default"),
+        }
+    }
+}
+
+/// The body-dependent part of an activation reply.
+///
+/// The ordinary reply fills `molecule`/`markdown`; the `publication=true`
+/// metadata projection fills `document` instead and reads no body at all.
+struct Presentation<'a, 'b> {
+    molecule: Option<&'b str>,
+    markdown: Option<&'b str>,
+    document: Option<Document<'a>>,
 }
 
 #[derive(Serialize)]
@@ -1242,8 +1659,9 @@ impl<'a> Projection<'a> {
 struct Activation<'a, 'b> {
     concept: &'a str,
     strategy: Option<&'static str>,
-    depth: u32,
-    molecule: &'b str,
+    depth: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    molecule: Option<&'b str>,
     triggers: &'a [String],
     node: Node<'a>,
     direct_edges: Vec<Edge<'a>>,
@@ -1251,7 +1669,25 @@ struct Activation<'a, 'b> {
     load_next: Vec<&'a str>,
     neighbors: Vec<Summary<'a>>,
     visited: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     markdown: Option<&'b str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    document: Option<Document<'a>>,
+}
+
+/// The concept's authored document facts, without its body.
+#[derive(Serialize)]
+struct Document<'a> {
+    source: &'static str,
+    edges: Vec<DocumentEdge<'a>>,
+}
+
+#[derive(Serialize)]
+struct DocumentEdge<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    target: &'a str,
+    confidence: &'static str,
 }
 
 #[derive(Serialize)]
@@ -1416,7 +1852,7 @@ fn text(out: &mut dyn Write, value: &Activation<'_, '_>) -> io::Result<()> {
     comma_list(out, value.triggers)?;
     out.write_all(b"]\nLOAD-NEXT: [")?;
     comma_list(out, &value.load_next)?;
-    writeln!(out, "]\n---\n{}", value.molecule)?;
+    writeln!(out, "]\n---\n{}", value.molecule.unwrap_or_default())?;
     if !value.neighbors.is_empty() {
         if let Some(strategy) = value.strategy {
             writeln!(
@@ -1435,4 +1871,246 @@ fn text(out: &mut dyn Write, value: &Activation<'_, '_>) -> io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Activation, Document, DocumentEdge, FilePath, Format, Node, Options, Projection,
+        Publication, PublicationBasis, Strategy, activity_traversal, is_publication, parse_depth,
+    };
+    use crate::http::Deadline;
+    use crate::test_fixture::Chain;
+    use sage_db_store::lease::AttemptLedger;
+    use sage_db_store::view::ViewBasis;
+    use sage_db_types::confidence::Confidence;
+    use sage_db_types::identity::{KbUuid, KbVersion, RecordRevision};
+    use sage_db_types::layer::SemanticLayer;
+    use sage_db_types::persist::{
+        ActorOrigin, CommonFields, Extensions, RecordKey, TermRecord, TermSource,
+    };
+    use sage_db_types::query::RunToCompletion;
+
+    fn term() -> TermRecord {
+        TermRecord {
+            key: RecordKey::term(1),
+            revision: RecordRevision::FIRST,
+            retired: false,
+            slug: "risk".to_owned(),
+            atom: "a risk".to_owned(),
+            layer: SemanticLayer::L1,
+            domains: vec!["product".to_owned()],
+            source: TermSource::Personal,
+            confidence: Confidence::Confirmed,
+            triggers: vec!["risk".to_owned()],
+            body_ref: [0; 32],
+            common: CommonFields {
+                recorded_by: None,
+                actor_origin: ActorOrigin::Unavailable,
+                reason: None,
+                created_at: 0,
+                updated_at: None,
+            },
+            legacy_id: None,
+            legacy_source_path: None,
+            legacy_content_digest: None,
+            legacy_source_file_digest: None,
+            legacy_source_revision: None,
+            extensions: Extensions::new(),
+            changed_fields: None,
+        }
+    }
+
+    #[test]
+    fn publication_flag_is_exactly_the_true_value() {
+        assert!(is_publication("publication=true"));
+        assert!(is_publication("format=json&publication=true&depth=2"));
+        assert!(is_publication("publication=true&kb=default"));
+        assert!(!is_publication("publication=false"));
+        assert!(!is_publication("publication"));
+        assert!(!is_publication("xpublication=true"));
+        assert!(!is_publication(""));
+    }
+
+    #[test]
+    fn publication_envelope_names_the_pinned_basis_and_keeps_the_value() {
+        let basis = ViewBasis {
+            kb_uuid: KbUuid::from_bytes([0x11; 16]),
+            version: KbVersion::new(7),
+            manifest_sha256: [0xab; 32],
+        };
+        let value = serde_json::json!({"nodes": [], "edges": []});
+        let rendered = serde_json::to_value(Publication {
+            basis: PublicationBasis::new(basis),
+            value: &value,
+        })
+        .unwrap();
+        assert_eq!(rendered.as_object().map(serde_json::Map::len), Some(2));
+        assert_eq!(
+            rendered["basis"],
+            serde_json::json!({
+                "kbUuid": "11".repeat(16),
+                "version": "7",
+                "manifestSha256": "ab".repeat(32),
+            })
+        );
+        assert_eq!(rendered["value"], value);
+    }
+
+    #[test]
+    fn publication_activation_value_omits_body_and_document() {
+        let term = term();
+        let value = Activation {
+            concept: &term.slug,
+            strategy: Some("exploration"),
+            depth: 2,
+            molecule: None,
+            triggers: &term.triggers,
+            node: Node::from(&term),
+            direct_edges: Vec::new(),
+            requires: Vec::new(),
+            load_next: Vec::new(),
+            neighbors: Vec::new(),
+            visited: vec![&term.slug],
+            markdown: None,
+            document: None,
+        };
+        let rendered = serde_json::to_value(&value).unwrap();
+        assert!(rendered.get("molecule").is_none());
+        assert!(rendered.get("markdown").is_none());
+        assert!(rendered.get("document").is_none());
+        assert_eq!(rendered["concept"], "risk");
+        assert_eq!(rendered["strategy"], "exploration");
+        assert_eq!(rendered["depth"], 2);
+        assert_eq!(rendered["node"]["id"], "risk");
+        assert_eq!(rendered["node"]["filePath"], "concepts/L1-core/risk.md");
+        assert_eq!(rendered["visited"], serde_json::json!(["risk"]));
+        let _ = FilePath(&term);
+    }
+
+    #[test]
+    fn publication_depth_accepts_positive_js_safe_integers_only() {
+        // Ordinary private requests keep the 1..=64 limit and its exact message.
+        assert_eq!(parse_depth("1", false).ok().unwrap(), 1);
+        assert_eq!(parse_depth("64", false).ok().unwrap(), 64);
+        for rejected in ["0", "65", "9007199254740991", "-1", ""] {
+            assert_eq!(
+                parse_depth(rejected, false).unwrap_err().message(),
+                "activation depth must be in 1..=64"
+            );
+        }
+
+        // The publication projection accepts the public Bun contract's larger
+        // Depth as a positive integer a JS Number carries exactly.
+        assert_eq!(parse_depth("65", true).ok().unwrap(), 65);
+        assert_eq!(
+            parse_depth("9007199254740991", true).ok().unwrap(),
+            9_007_199_254_740_991
+        );
+        for rejected in ["0", "9007199254740992", "-1", "1.5", "", "abc", "+"] {
+            assert_eq!(
+                parse_depth(rejected, true).unwrap_err().message(),
+                "activation depth must be a positive JS-safe integer"
+            );
+        }
+    }
+
+    #[test]
+    fn publication_document_serializes_source_and_typed_authored_edges() {
+        let document = Document {
+            source: "personal",
+            edges: vec![
+                DocumentEdge {
+                    kind: "is-a",
+                    target: "parent",
+                    confidence: "confirmed",
+                },
+                DocumentEdge {
+                    kind: "depends-on",
+                    target: "prereq",
+                    confidence: "hypothetical",
+                },
+            ],
+        };
+        let rendered = serde_json::to_value(&document).unwrap();
+        assert_eq!(rendered["source"], "personal");
+        assert_eq!(
+            rendered["edges"],
+            serde_json::json!([
+                {"type": "is-a", "target": "parent", "confidence": "confirmed"},
+                {"type": "depends-on", "target": "prereq", "confidence": "hypothetical"},
+            ])
+        );
+    }
+
+    fn options(strategy: Option<Strategy>) -> Options<'static> {
+        Options {
+            format: Format::Text,
+            kb: None,
+            strategy,
+            depth: 1,
+        }
+    }
+
+    /// A strategy activation stays inside its allowance on a large quiet publication.
+    ///
+    /// 384 terms in 128 independent chains. A strategy evaluates every vertex so the
+    /// traversal can expand through derived prerequisites, and evaluating each component
+    /// separately exhausted the default work-byte allowance before the reply was built.
+    /// Every source outside the activated chain's component is unobservable, so only the
+    /// activated chain's own prerequisites are computed.
+    #[test]
+    fn strategy_activation_evaluates_only_the_activated_component() {
+        let chain = Chain::depends_on(128, 2);
+        let view = chain.view();
+        let mut projection = Projection::fixture(&chain.terms, &chain.assertions);
+        let mut ledger =
+            AttemptLedger::open(256 * 1024 * 1024, 10_000_000, &RunToCompletion).unwrap();
+        let control = Deadline::new();
+        let visited = match activity_traversal(
+            &mut projection,
+            &view,
+            0,
+            &options(Some(Strategy::Generation)),
+            &control,
+            &mut ledger,
+        ) {
+            Ok(visited) => visited,
+            Err(failure) => panic!("one chain must fit one allowance: {}", failure.message()),
+        };
+        assert_eq!(visited, vec![0, 1, 2]);
+        let requires: Vec<&str> = projection.nodes[0]
+            .requires
+            .iter()
+            .map(|&at| projection.nodes[at].term.slug.as_str())
+            .collect();
+        assert_eq!(requires, vec!["c000-01", "c000-02"]);
+        assert_eq!(projection.nodes[0].direct_count, 1);
+    }
+
+    /// The same pruning must not skip the whole-graph rule check.
+    ///
+    /// The activated chain is terminal, so no source has a prerequisite to compute and
+    /// every source is skipped. The unrelated L1 to L2 `is-a` violates the committed
+    /// layer rule, so the activation must still be refused.
+    #[test]
+    fn pruned_strategy_activation_still_refuses_an_invalid_publication() {
+        let chain = Chain::terminal_pair_with_layer_violation();
+        let view = chain.view();
+        let mut projection = Projection::fixture(&chain.terms, &chain.assertions);
+        let mut ledger =
+            AttemptLedger::open(256 * 1024 * 1024, 10_000_000, &RunToCompletion).unwrap();
+        assert!(
+            activity_traversal(
+                &mut projection,
+                &view,
+                0,
+                &options(Some(Strategy::Generation)),
+                &Deadline::new(),
+                &mut ledger,
+            )
+            .is_err(),
+            "an invalid publication must never be answered"
+        );
+    }
 }

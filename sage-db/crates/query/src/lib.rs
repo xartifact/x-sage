@@ -49,7 +49,7 @@ pub mod requires;
 
 pub use facts::{
     Answer, FactAnswer, FactQuery, FactQueryError, SnapshotField, answer_relation,
-    answer_relation_validated, explain_fact, point_fact,
+    answer_relation_validated, explain_fact, point_fact, validate_view,
 };
 pub use requires::{RequiresAnswer, RequiresError, requires};
 pub use sage_db_infer::ValidatedGraph;

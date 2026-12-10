@@ -14,6 +14,9 @@ mod operator_read;
 mod proposal_files;
 mod queue_reads;
 mod runtime;
+// Test-only fixtures for the projections that evaluate the fact engine.
+#[cfg(test)]
+mod test_fixture;
 
 use std::env;
 use std::fs::File;

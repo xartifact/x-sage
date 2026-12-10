@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, Utc};
 use sage_db_kernel::auth::{Capability, Grants};
-use sage_db_kernel::snapshot::{Expectation, Snapshot};
+use sage_db_kernel::snapshot::{Expectation, GraphCache, Snapshot};
 use sage_db_protocol::generated::ErrorCode;
 use sage_db_query::Answer;
 use sage_db_store::fold::FoldedRecord;
@@ -29,18 +29,19 @@ use sage_db_types::snapshot::SnapshotView;
 use serde::{Serialize, Serializer};
 
 use crate::activation::{
-    Format, JSON, Link, MAX_TERMS, Node, Projection, TEXT, decode_component, facts_for_display,
-    format, limit, parameter, parts, push, render_error, reserve, snapshot_error, source_label,
-    step,
+    Format, JSON, Link, MAX_TERMS, Node, Projection, TEXT, ValidatedView, decode_component,
+    facts_validated, format, limit, parameter, parts, publication, push, render_error, reserve,
+    respond_publication, snapshot_error, source_label, step, validation_pass,
 };
 use crate::http::{self, Deadline, Failure, Head, Route};
 
 const MAX_VIZ_BYTES: usize = 512 * 1024;
 const MAX_SEMANTIC_ROWS: usize = Budget::DEFAULT.max_rows as usize;
 
-pub(crate) fn serve<F: FileSystem>(
-    store: &mut Store<F>,
+pub(crate) fn serve<'a, F: FileSystem>(
+    store: &'a mut Store<F>,
     grants: &Grants<'_>,
+    graph_cache: &'a mut GraphCache,
     head: &Head<'_>,
     socket: &TcpStream,
     control: &Deadline,
@@ -76,8 +77,15 @@ pub(crate) fn serve<F: FileSystem>(
     } else {
         Vec::new()
     };
-    let snapshot = Snapshot::open(store, Expectation::at(basis.kb_uuid, basis.version), ledger)
-        .map_err(snapshot_error)?;
+    // One semantic validation per publication, not per displayed source: the graph and
+    // the pass recorded on it are retained by the service cache.
+    let snapshot = Snapshot::open_cached(
+        store,
+        Expectation::at(basis.kb_uuid, basis.version),
+        ledger,
+        graph_cache,
+    )
+    .map_err(snapshot_error)?;
     if snapshot
         .store()
         .view()
@@ -100,6 +108,9 @@ pub(crate) fn serve<F: FileSystem>(
     } else {
         authored_edges(&graph, graph.edges.len(), ledger)?
     };
+    if publication(head) {
+        return respond_publication(socket, basis, &GraphReply { nodes, edges }, control, ledger);
+    }
     reply(socket, JSON, control, ledger, |out| {
         json(out, &GraphReply { nodes, edges })
     })
@@ -253,33 +264,80 @@ fn authored_walk(
     Ok(())
 }
 
+/// Every displayed semantic row, over the graph validation pass this publication holds.
+///
+/// Each source still pays its own evaluation, but the whole-graph validation runs once
+/// for the whole request (and, for a retained publication, once per publication) rather
+/// than once per source.
 fn semantic_edges<'a>(
-    snapshot: &impl SnapshotView,
+    snapshot: &impl ValidatedView,
     graph: &Projection<'a>,
     control: &Deadline,
     ledger: &mut dyn SharedLedger,
 ) -> Result<Vec<GraphEdge<'a>>, Failure> {
-    let profile = snapshot.rules().profile;
+    let profile = snapshot.view().rules().profile;
     let mut edges = authored_edges(graph, MAX_SEMANTIC_ROWS, ledger)?;
     append_mirrors(&mut edges, graph, profile, ledger)?;
 
     let mut budget = Budget::DEFAULT;
+    validation_pass(snapshot, &mut budget, control)?;
     let mut visited = reserve(graph.nodes.len(), ledger)?;
     let mut queue = reserve(graph.nodes.len(), ledger)?;
     let mut indexed = reserve(graph.nodes.len(), ledger)?;
     let mut native_targets = reserve(graph.nodes.len(), ledger)?;
+    let mut carries_premise = reserve(graph.nodes.len(), ledger)?;
     for _ in &graph.nodes {
         push(&mut visited, None, ledger)?;
         push(&mut indexed, None, ledger)?;
+        push(&mut carries_premise, false, ledger)?;
     }
     for relation in RelationId::ALL
         .into_iter()
         .filter(|r| r.spec(profile).transitive)
     {
+        let seeds = |authored: RelationId| {
+            relation == RelationId::DependsOn && authored.spec(profile).implies_dependency
+        };
+        let premise = |authored: RelationId| authored == relation || seeds(authored);
+        // Which terms carry an authored premise of this relation at all. One charged
+        // pass over the assertions, so the per-source test below reads a flag instead
+        // of walking the graph again.
+        carries_premise.fill(false);
+        for edge in &graph.edges {
+            step(ledger)?;
+            if premise(edge.record.relation) {
+                carries_premise[edge.from] = true;
+            }
+        }
         for (origin, vertex) in graph.nodes.iter().enumerate() {
             step(ledger)?;
+            // A vertex with no outgoing assertion seeds no fact under a transitive
+            // relation: closure and the definition implication both grow from an
+            // outgoing premise. Symmetric completion is untouched: those relations are
+            // not transitive and are therefore never queried here.
+            //
+            // Nor can a source whose premises are all terminal add a row: a derived row
+            // needs a second authored premise to compose, unless the rule itself turns a
+            // single definition assertion into a dependency. This is a necessary
+            // condition over authored adjacency only; the engine still decides every
+            // row, so skipping here cannot hide one — the authored rows it would repeat
+            // are already in `edges`.
+            let mut contributes = false;
+            for hop in graph.outgoing(origin) {
+                step(ledger)?;
+                let kind = hop.record.relation;
+                if premise(kind) && (seeds(kind) || carries_premise[hop.target]) {
+                    contributes = true;
+                    break;
+                }
+            }
+            if !contributes {
+                continue;
+            }
             let source = term_id(vertex.term.key)?;
-            let answer = facts_for_display(snapshot, source, relation, true, &mut budget, control)?;
+            // Proofs are requested because a derived row's witness names an authored
+            // premise, and that premise is read from the proof, not guessed.
+            let answer = facts_validated(snapshot, source, relation, true, &mut budget, control)?;
             authored_walk(graph, origin, relation, &mut visited, &mut queue, ledger)?;
             native_targets.clear();
             for row in answer.rows() {
@@ -295,7 +353,7 @@ fn semantic_edges<'a>(
                     let display = visited[target].filter(|hop| hop.confidence == confidence);
                     let witness = match display {
                         Some(hop) => Witness::Via([&graph.nodes[hop.first].term.slug]),
-                        None => proof_witness(snapshot, graph, &answer, row, ledger)?,
+                        None => proof_witness(snapshot.view(), graph, &answer, row, ledger)?,
                     };
                     add_edge(
                         &mut edges,
@@ -313,7 +371,7 @@ fn semantic_edges<'a>(
                         return Err(Failure::internal());
                     }
                     let confidence = row.annotation.confidence().ok_or_else(Failure::internal)?;
-                    let witness = proof_witness(snapshot, graph, &answer, row, ledger)?;
+                    let witness = proof_witness(snapshot.view(), graph, &answer, row, ledger)?;
                     add_edge(
                         &mut edges,
                         derived_edge(graph, origin, target, relation, confidence, witness),
@@ -729,7 +787,12 @@ fn visualise(
 
 #[cfg(test)]
 mod tests {
-    use super::trim_markdown;
+    use super::{semantic_edges, trim_markdown};
+    use crate::activation::Projection;
+    use crate::http::Deadline;
+    use crate::test_fixture::Chain;
+    use sage_db_store::lease::AttemptLedger;
+    use sage_db_types::query::RunToCompletion;
 
     #[test]
     fn molecule_boundary_uses_legacy_unicode_whitespace() {
@@ -737,6 +800,74 @@ mod tests {
         assert_eq!(
             trim_markdown(" \u{0085}quoted\u{0085} "),
             "\u{0085}quoted\u{0085}"
+        );
+    }
+
+    /// The public semantic graph at the projection's own term ceiling.
+    ///
+    /// 384 terms in 128 independent two-edge `depends-on` chains: 256 authored rows and
+    /// one derived row per chain. Before the request reused one validation pass and
+    /// skipped sources with nothing to compose, the 256th source exhausted the default
+    /// work-byte allowance and the route answered 503. The rows themselves must be
+    /// exactly the authored pairs plus the composed pair, each with its authored witness.
+    #[test]
+    fn semantic_graph_of_a_chain_ceiling_publishes_every_authored_and_derived_row() {
+        let chain = Chain::depends_on(128, 2);
+        let view = chain.view();
+        let projection = Projection::fixture(&chain.terms, &chain.assertions);
+        let mut ledger =
+            AttemptLedger::open(256 * 1024 * 1024, 10_000_000, &RunToCompletion).unwrap();
+        let control = Deadline::new();
+        let edges = match semantic_edges(&view, &projection, &control, &mut ledger) {
+            Ok(edges) => edges,
+            Err(failure) => panic!(
+                "one chain ceiling must fit one request allowance, refused: {}",
+                failure.message()
+            ),
+        };
+        let rows = serde_json::to_value(&edges).unwrap();
+        let mut shown: Vec<(String, String, Option<String>)> = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["from"].as_str().unwrap().to_owned(),
+                    row["target"].as_str().unwrap().to_owned(),
+                    row.get("derived")
+                        .map(|witness| witness[0].as_str().unwrap().to_owned()),
+                )
+            })
+            .collect();
+        let mut expected: Vec<(String, String, Option<String>)> = Vec::new();
+        for chain_index in 0..128 {
+            let slug = |step: u8| format!("c{chain_index:03}-{step:02}");
+            expected.push((slug(0), slug(1), None));
+            expected.push((slug(1), slug(2), None));
+            expected.push((slug(0), slug(2), Some(slug(1))));
+        }
+        shown.sort();
+        expected.sort();
+        assert_eq!(shown, expected);
+    }
+
+    /// Pruning must not let a publication skip the whole-graph rule check.
+    ///
+    /// Every source here is terminal, so no source has anything to compose and the
+    /// display prefilters skip them all. The unrelated L1 to L2 `is-a` violates the
+    /// committed layer rule, so the request must still be refused rather than answer
+    /// from a publication that was never validated.
+    #[test]
+    fn pruned_semantic_graph_still_refuses_an_invalid_publication() {
+        let chain = Chain::terminal_pair_with_layer_violation();
+        let view = chain.view();
+        let projection = Projection::fixture(&chain.terms, &chain.assertions);
+        let mut ledger =
+            AttemptLedger::open(256 * 1024 * 1024, 10_000_000, &RunToCompletion).unwrap();
+        let control = Deadline::new();
+        assert!(
+            semantic_edges(&view, &projection, &control, &mut ledger).is_err(),
+            "an invalid publication must never be answered"
         );
     }
 }

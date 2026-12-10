@@ -38,15 +38,29 @@ The evaluator still verifies the query binding, charges evaluation, observes can
 and produces its own rows and proofs on every call. The graph owns the reservation for its
 indices across requests. Each request owns the reservation for its borrowed record tables.
 
-The public Bun edges route calls the private Rust `ReadGraphSnapshot` RPC and computes
-its legacy semantic graph in TypeScript. That RPC reuses the structural graph. A structural
-read does not initiate semantic validation. The native compatibility edges route can also
-reuse semantic validation. These paths have different end-to-end costs.
+These paths differ in where the answer is computed. At `4f6da2b`, the commit the US-584
+table below measured, the public edges route called the private Rust
+`ReadGraphSnapshot` RPC and computed its legacy semantic graph in TypeScript over the
+whole graph. That RPC reuses the structural graph, and a structural read does not
+initiate semantic validation.
+
+The current public projections read the native publication form of the same routes
+instead — `/api/graph?semantic=true`, `/api/concepts/:slug/edges` and
+`/api/concepts/:slug`, each with `publication=true`. Those forms are answered by the
+canonical evaluator on the retained graph, so the semantic graph, the typed incoming
+edges and the activation prerequisites are all native rows. They share one graph cache
+with the native compatibility routes: one whole-graph validation per publication rather
+than per source, one evaluation per source that can contribute a row, and no evaluation
+for a source whose authored premises cannot compose. `ReadGraphSnapshot` remains the
+structural read, not a semantic one.
 
 ## Local performance measurements (US-584)
 
-The baseline was commit `616bf377`. Measurements used Rust 1.98.1 release builds,
-Bun 1.4.5 and an Apple M4 Pro on macOS arm64. Times below are milliseconds.
+The baseline was commit `616bf377`; the optimized column is `4f6da2b`, where the public
+edges route still computed its closure in TypeScript, so those rows measure that path and
+not the native publication projections described above. Measurements used Rust 1.98.1
+release builds, Bun 1.4.5 and an Apple M4 Pro on macOS arm64. Times below are
+milliseconds.
 
 | Read | Baseline P50 | Optimized P50 | Baseline P95 | Optimized P95 |
 | --- | ---: | ---: | ---: | ---: |

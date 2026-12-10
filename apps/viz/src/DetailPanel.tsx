@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import MarkdownContent from "./MarkdownContent";
 import { X, Pencil, ArrowRight, ArrowLeft, ArrowLeftRight } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -9,6 +10,7 @@ import { domainName } from "./graph-browser";
 
 interface DetailPanelProps {
   node: GraphNode | null;
+  children?: ReactNode;
   edges: GraphEdge[];
   allNodes: GraphNode[];
   onClose: () => void;
@@ -18,6 +20,7 @@ interface DetailPanelProps {
 
 export default function DetailPanel({
   node,
+  children,
   edges,
   allNodes,
   onClose,
@@ -144,7 +147,7 @@ export default function DetailPanel({
           <h3 className="text-sm font-semibold">
             完整概念
           </h3>
-          <MarkdownContent content={node.molecule} />
+          {children ?? (node.molecule !== undefined && <MarkdownContent content={node.molecule} />)}
         </section>
       </div>
     </aside>

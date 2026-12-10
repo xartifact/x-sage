@@ -97,6 +97,58 @@ impl ValidatedGraph {
     pub fn graph(&self) -> &BaseGraph {
         &self.graph
     }
+
+    /// Run the whole-graph check this wrapper exists for, without evaluating a query.
+    ///
+    /// This is exactly the pass [`OptimizedExecutor::solve_validated`] performs before its
+    /// first evaluation, on its own: the same rules, the same meter, the same
+    /// success-only record. A caller that must prove a publication valid without asking a
+    /// question about it can therefore do so, and a later solve on this wrapper skips the
+    /// pass because it already succeeded.
+    ///
+    /// A warm call spends nothing: no steps, rows, bytes or proof nodes, because the
+    /// retained verdict is the whole answer. A cold call charges everything it does to
+    /// `work` and records success only when the pass actually succeeded.
+    ///
+    /// # Errors
+    /// [`QueryError::InvalidRequest`] when the graph violates the active rule profile,
+    /// plus the budget and control refusals of the validation itself. None of them
+    /// records success.
+    pub fn validate(&self, control: &dyn QueryControl, work: &mut Work) -> Result<(), QueryError> {
+        validate_once(&self.graph, Some(self), control, work)
+    }
+}
+
+/// The whole-graph check, recording success on `record` when there is one.
+///
+/// One implementation for the raw and the retained path, so a caller cannot get a
+/// different verdict depending on which entry point it used.
+fn validate_once(
+    graph: &BaseGraph,
+    record: Option<&ValidatedGraph>,
+    control: &dyn QueryControl,
+    work: &mut Work,
+) -> Result<(), QueryError> {
+    if record.is_some_and(|validated| validated.validated.get().is_some()) {
+        return Ok(());
+    }
+    // Whole-candidate validation: a query against an invalid candidate must not return
+    // facts that the profile forbids.
+    let report = validate::validate(graph, control, work)?;
+    if !report.is_valid() {
+        work.check_exit(control)?;
+        return Err(QueryError::InvalidRequest {
+            reason: "candidate graph violates the active rule profile",
+        });
+    }
+    // Success only: an invalid report or an interrupted validation leaves the marker
+    // unset, and the next call validates again. The marker is set before query
+    // evaluation, because validation is a property of the graph; a later evaluation
+    // refusal does not make the graph invalid.
+    if let Some(record) = record {
+        let _ = record.validated.set(());
+    }
+    Ok(())
 }
 
 /// The optimized executor.
@@ -192,27 +244,9 @@ impl OptimizedExecutor {
         // fact queries; only an explicit transitive `+` request is a future DSL
         // concern, not a property of this interface.
 
-        // Whole-candidate validation runs unless this exact wrapper already recorded
-        // a successful pass. A query against an invalid candidate must not return
-        // facts that the profile forbids.
-        let skip_validation =
-            validated.is_some_and(|validated| validated.validated.get().is_some());
-        if !skip_validation {
-            let report = validate::validate(graph, control, work)?;
-            if !report.is_valid() {
-                work.check_exit(control)?;
-                return Err(QueryError::InvalidRequest {
-                    reason: "candidate graph violates the active rule profile",
-                });
-            }
-            // Success only: an invalid report or an interrupted validation leaves the
-            // marker unset, and the next call validates again. The marker is set before
-            // query evaluation, because validation is a property of the graph; a later
-            // evaluation refusal does not make the graph invalid.
-            if let Some(validated) = validated {
-                let _ = validated.validated.set(());
-            }
-        }
+        // Whole-candidate validation runs unless this exact wrapper already recorded a
+        // successful pass. The same helper answers a caller that only wanted the pass.
+        validate_once(graph, validated, control, work)?;
 
         let reaches = evaluate_relation(graph, query, control, work)?;
         let mut result = assemble(graph, query, control, work, &reaches)?;

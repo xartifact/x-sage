@@ -433,6 +433,50 @@ pub fn answer_relation_validated<V: SnapshotView + ?Sized>(
     solve_common(view, Some(validated), query, control, &mut work)
 }
 
+/// Prove a view's whole graph valid once, without asking a question about it.
+///
+/// This is exactly the pass [`answer_relation_validated`] runs before its first
+/// evaluation, exposed for callers that must establish that a publication satisfies the
+/// active rule profile but have no query whose answer they want — a projection whose
+/// sources were all skipped, for instance. When the graph already carries a successful
+/// pass this costs nothing and reports zero work; a cold call charges everything it does
+/// and records success only if it succeeded.
+///
+/// The returned [`ExecStats`] is the real cost of this call, so a caller that keeps a
+/// cumulative allowance can debit it exactly instead of guessing. `budget` is that
+/// allowance as it stands: it bounds this pass and is not itself charged twice.
+///
+/// # Errors
+///
+/// [`FactQueryError::Executor`] wrapping [`QueryError::InvalidRequest`] when `validated`
+/// belongs to a different graph object or the graph violates the rule profile, plus the
+/// budget and control refusals of the validation itself.
+pub fn validate_view<V: SnapshotView + ?Sized>(
+    view: &V,
+    validated: &ValidatedGraph,
+    budget: Budget,
+    control: &dyn QueryControl,
+) -> Result<ExecStats, FactQueryError> {
+    // The same object-identity check the answering path makes: a validation recorded on
+    // one graph proves nothing about another.
+    if !std::ptr::eq(view.graph(), validated.graph()) {
+        return Err(QueryError::InvalidRequest {
+            reason: "validated graph is not the graph of this snapshot view",
+        }
+        .into());
+    }
+    let mut work = Work::new(budget);
+    control.checkpoint().map_err(QueryError::Stopped)?;
+    validated.validate(control, &mut work)?;
+    control.checkpoint().map_err(QueryError::Stopped)?;
+    Ok(ExecStats {
+        steps: work.steps(),
+        work_rows: work.work_rows(),
+        work_bytes: work.work_bytes(),
+        proof_nodes: work.proof_nodes(),
+    })
+}
+
 /// Answer "is `source relation to` true" from one complete evaluation.
 ///
 /// The evaluation is the same one [`answer_relation`] runs. Absence is reported only

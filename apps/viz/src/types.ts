@@ -20,11 +20,12 @@ export interface GraphNode {
   source: Source;
   triggers: string[];
   filePath: string;
-  molecule: string;
+  title?: string;
+  molecule?: string;
 }
 
 export function conceptName(node: GraphNode): string {
-  return node.molecule.match(/^#\s+(.+)$/m)?.[1]?.trim() || node.id;
+  return node.title?.trim() || node.molecule?.match(/^#\s+(.+)$/m)?.[1]?.trim() || node.id;
 }
 
 export interface GraphEdge {

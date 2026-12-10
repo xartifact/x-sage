@@ -45,7 +45,7 @@ export function createApp(options: AppOptions) {
   const ctx: KbContext = { ...kb(options.kbRoot), ...(options.registryPath ? { registryPath: options.registryPath } : {}) };
   const app = new Hono();
 
-  app.use("*", cors({ origin: options.corsOrigin ?? "*" }));
+  app.use("*", cors({ origin: options.corsOrigin ?? "*", exposeHeaders: ["ETag"] }));
 
   // The viz payload is ~93 KB of JSON and every response is generated per
   // request, so compression is the difference between usable and not over a
@@ -128,19 +128,30 @@ export function createApp(options: AppOptions) {
     url.searchParams.forEach((value, key) => {
       query[key] = value;
     });
+    const ifNoneMatch = c.req.header("if-none-match");
 
     const request: ApiRequest = {
       method: c.req.method as ApiMethod,
       path,
       query,
       ...(body === undefined ? {} : { body }),
+      ...(ifNoneMatch === undefined ? {} : { headers: { "if-none-match": ifNoneMatch } }),
     };
 
     const response = await handleRequest(ctx, request, c.req.header("accept"), options.nativeTermReader);
+    // `304` carries no body, and the dispatcher's validators are the only headers
+    // this layer adds: everything else is Content-Type for the body it describes.
+    if (response.status === 304) {
+      return new Response(null, {
+        status: 304,
+        ...(response.headers === undefined ? {} : { headers: response.headers }),
+      });
+    }
     return new Response(response.body, {
       status: response.status,
       headers: {
         "content-type": response.contentType,
+        ...response.headers,
       },
     });
   });

@@ -14,6 +14,21 @@ export { buildVizPayload } from "./viz.ts";
 export type { VizNode, VizEdge, VizPayload } from "./viz.ts";
 
 export {
+  ifNoneMatchSatisfies,
+  publicationKey,
+  readFixtureTopology,
+  topologyEtag,
+  vizTopologyFromGraph,
+  vizTopologyFromViz,
+} from "./viz-topology.ts";
+export type {
+  FixtureTopology,
+  PublicationBasis,
+  VizTopologyNode,
+  VizTopologyPayload,
+} from "./viz-topology.ts";
+
+export {
   createCheckpoint,
   getCheckpoint,
   saveCheckpoint,
@@ -42,7 +57,7 @@ export { validateConcepts } from "./validate.ts";
 export type { ConceptValidationReport } from "./validate.ts";
 
 export { handleRequest, wantsText, nativeKnowledgeBases } from "./api.ts";
-export type { ApiMethod, ApiRequest, ApiResponse, NativeTermReader, NativeCatalog, NativeCatalogEntry, NativeSource } from "./api.ts";
+export type { ApiMethod, ApiRequest, ApiResponse, NativeTermReader, NativeCatalog, NativeCatalogEntry, NativeSource, NativeViewBasis } from "./api.ts";
 
 export {
   renderActivation,

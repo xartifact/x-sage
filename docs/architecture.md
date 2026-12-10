@@ -341,6 +341,14 @@ x-sage --server https://x-sage.example.com activate decision
 `/concepts/:id/body` 只读一个文件。正文写回也不复用 atom 的整档重序列化——
 它按字节替换 frontmatter 之后的部分，元数据原样保留。
 
+**native 模式下语义由数据库计算**：接上 sage-db 后，`GET /api/graph?semantic=true`、
+`GET /api/concepts/:id/edges` 与 `GET /api/concepts/:id` 的答案取自数据库的规则记录
+（新库 `formal-v1`，迁移库 `legacy-v1`），并随回应带上该次读取的发布基线，保证同一
+回复里的正文与事实来自同一版本。Bun 不再用 Markdown 闭包重算这些事实：`formal-v1`
+的 R3 会把定义边推成 `depends-on`，并按最宽支撑选见证，与 Markdown 闭包的结果不同，
+重算等于在同一路由下换一种语义。适配器缺少对应端口时返回 503，只有 Markdown 模式
+（未接数据库）才在本地推导。公开的参数校验、错误消息与文本渲染仍留在服务层。
+
 **冲突用 409**：正文提案带 `expectedRevision`（提交与合并各校验一次），
 基线变化返回 409 且提案保持可审阅；合并失败（提案本身不合法）返回 422。
 

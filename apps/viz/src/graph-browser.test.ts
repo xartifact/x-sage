@@ -4,7 +4,7 @@ import { defaultGraphCamera, graphLabelMode, graphProjection, panGraphView, rota
 import { EDGE_TYPES, LAYERS, type GraphData, type GraphNode, type Layer } from "./types";
 
 const concept = (id: string, domain: string[], layer: Layer, triggers: string[]): GraphNode => ({
-  id, domain, layer, triggers, molecule: `# ${id}`, atom: "A test concept",
+  id, domain, layer, triggers, atom: "A test concept",
   source: "domain", confidence: "confirmed", filePath: `${id}.md`,
 });
 const graph: GraphData = {

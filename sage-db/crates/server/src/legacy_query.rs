@@ -20,9 +20,9 @@ use sage_db_types::snapshot::SnapshotView;
 use serde::Serialize;
 
 use crate::activation::{
-    Format, JSON, Node, Projection, TEXT, active_slug, decode_component, facts_validated, format,
-    limit, missing, parameter, parts, push, render_error, reserve, snapshot_error, sort, step,
-    wants_text,
+    Format, JSON, Node, Projection, TEXT, ValidatedView, active_slug, decode_component,
+    facts_validated, format, limit, missing, parameter, parts, publication, push, render_error,
+    reserve, respond_publication, snapshot_error, sort, step, validation_pass, wants_text,
 };
 use crate::http::{self, Deadline, Failure, Head, Route};
 
@@ -175,6 +175,9 @@ pub(crate) fn serve<'a, F: FileSystem>(
             direction: options.direction.name(),
             edges: hits,
         };
+        if publication(head) {
+            return respond_publication(socket, basis, &result, control, ledger);
+        }
         http::respond_with(socket, "200 OK", mime, control, ledger, |out| {
             if use_text {
                 edge_text(out, &result)
@@ -246,8 +249,8 @@ struct EdgeReply<'a, 'slug> {
     edges: Vec<Hit<'a>>,
 }
 
-fn edge_hits<'a, F: FileSystem>(
-    snapshot: &Snapshot<'_, F>,
+fn edge_hits<'a>(
+    snapshot: &impl ValidatedView,
     graph: &Projection<'a>,
     origin: usize,
     options: &EdgeOptions,
@@ -255,7 +258,7 @@ fn edge_hits<'a, F: FileSystem>(
     ledger: &mut dyn SharedLedger,
 ) -> Result<Vec<Hit<'a>>, Failure> {
     let mut hits: Vec<Hit<'a>> = reserve(graph.edges.len() + 6 * graph.nodes.len(), ledger)?;
-    let profile = snapshot.rules().profile;
+    let profile = snapshot.view().rules().profile;
     // Index the displayed symmetric group so additional authored support can raise
     // its confidence without changing either underlying assertion's direction.
     let mut symmetric = reserve(graph.nodes.len(), ledger)?;
@@ -324,8 +327,8 @@ fn edge_hits<'a, F: FileSystem>(
     Ok(hits)
 }
 
-fn derive_hits<'a, F: FileSystem>(
-    snapshot: &Snapshot<'_, F>,
+fn derive_hits<'a>(
+    snapshot: &impl ValidatedView,
     graph: &Projection<'a>,
     origin: usize,
     options: &EdgeOptions,
@@ -333,10 +336,21 @@ fn derive_hits<'a, F: FileSystem>(
     ledger: &mut dyn SharedLedger,
     hits: &mut Vec<Hit<'a>>,
 ) -> Result<(), Failure> {
-    let profile = snapshot.rules().profile;
-    let validated = snapshot.validated_graph();
+    let profile = snapshot.view().rules().profile;
     let mut budget = Budget::DEFAULT;
+    validation_pass(snapshot, &mut budget, control)?;
     let selected = active_id(graph.nodes[origin].term.key)?;
+    // An incoming derived row `from -> origin` is only possible when `from` shares an
+    // undirected authored component with the queried concept: R1, R2 and R3 only
+    // combine authored assertions. Restricting the candidate sources to that component
+    // skips evaluations whose answer cannot contain the row being asked for; the
+    // evaluator still decides every surviving case. An outgoing-only read has exactly one
+    // candidate — the concept itself — so it needs no scope.
+    let scope = if options.direction.includes(Direction::In) {
+        Some(graph.component(origin, ledger)?)
+    } else {
+        None
+    };
     for relation in RelationId::ALL {
         step(ledger)?;
         if !relation.spec(profile).transitive || !options.follows(relation) {
@@ -352,11 +366,19 @@ fn derive_hits<'a, F: FileSystem>(
             if !options.direction.includes(direction) {
                 continue;
             }
+            // Closure and definition implication only seed facts from an outgoing
+            // assertion, so an edgeless vertex answers no transitive fact. Skipping
+            // it avoids a full candidate preparation per relation for nothing.
+            if graph.outgoing(from).is_empty()
+                || (from != origin && scope.as_ref().is_some_and(|inside| !inside[from]))
+            {
+                continue;
+            }
             let answer = facts_validated(
                 snapshot,
-                validated,
                 active_id(node.term.key)?,
                 relation,
+                false,
                 &mut budget,
                 control,
             )?;
@@ -553,4 +575,67 @@ fn path_text(out: &mut dyn Write, reply: &PathReply<'_, '_>) -> io::Result<()> {
         writeln!(out, "  {}. {}: {}", i + 1, node.id, node.atom)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Direction, EdgeOptions, edge_hits};
+    use crate::activation::Projection;
+    use crate::http::Deadline;
+    use crate::test_fixture::Chain;
+    use sage_db_store::lease::AttemptLedger;
+    use sage_db_types::query::RunToCompletion;
+    use sage_db_types::relation::RelationId;
+
+    /// A typed incoming derived read on a large quiet publication.
+    ///
+    /// 384 terms in 128 independent chains. Only the queried chain's component can
+    /// contain a source that reaches this concept, and only its head reaches it through
+    /// a composed path; asking every source in every other component for the same row
+    /// exhausted the default work-byte allowance. The answer must still be exactly the
+    /// one composed support plus the authored one.
+    #[test]
+    fn typed_incoming_derived_edges_survive_a_chain_ceiling() {
+        let chain = Chain::depends_on(128, 2);
+        let view = chain.view();
+        let projection = Projection::fixture(&chain.terms, &chain.assertions);
+        let mut ledger =
+            AttemptLedger::open(256 * 1024 * 1024, 10_000_000, &RunToCompletion).unwrap();
+        let options = match EdgeOptions::parse("dir=in&type=depends-on&derived=true") {
+            Ok(options) => options,
+            Err(failure) => panic!(
+                "query parameters are the ones this test wrote: {}",
+                failure.message()
+            ),
+        };
+        assert!(options.direction.includes(Direction::In));
+        assert_eq!(options.relation, Some(RelationId::DependsOn));
+        let hits = match edge_hits(
+            &view,
+            &projection,
+            2,
+            &options,
+            &Deadline::new(),
+            &mut ledger,
+        ) {
+            Ok(hits) => hits,
+            Err(failure) => panic!("one chain must fit one allowance: {}", failure.message()),
+        };
+        let shown: Vec<(String, bool)> = serde_json::to_value(&hits)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|hit| {
+                (
+                    hit["other"]["id"].as_str().unwrap().to_owned(),
+                    hit["derived"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            vec![("c000-00".to_owned(), true), ("c000-01".to_owned(), false),]
+        );
+    }
 }

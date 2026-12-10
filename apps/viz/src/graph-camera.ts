@@ -25,7 +25,9 @@ export function graphLabelMode(value: unknown): GraphLabelMode {
 }
 
 export function graphLabel(node: GraphNode): string {
-  const title = conceptName(node).replace(/(?<=\p{Script=Han})\s+[A-Z].*$/u, "");
+  const name = conceptName(node);
+  if (name === node.id) return name;
+  const title = name.replace(/(?<=\p{Script=Han})\s+[A-Z].*$/u, "");
   return title.length > 14 ? title.slice(0, 13) + "…" : title;
 }
 

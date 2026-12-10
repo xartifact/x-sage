@@ -1,12 +1,13 @@
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { ConceptFrontmatterSchema, ConceptIdSchema, GraphSchema, ManifestRowSchema } from "@x-sage/core/types";
 
-import type { ReviewProposalRequest, SubmitProposalRequest, RevPair, CommitCommandRequest, ReadGraphSnapshotRequest, ReadProposalFilesRequest, ReadTermTextRequest, ReadTermTextResponse } from "../../../packages/protocol/src/generated.ts";
+import type { ReviewProposalRequest, SubmitProposalRequest, RevPair, CommitCommandRequest, HandshakeRequest, ReadGraphSnapshotRequest, ReadProposalFilesRequest, ReadTermTextRequest, ReadTermTextResponse } from "../../../packages/protocol/src/generated.ts";
 import { normalizeBody, MAX_BODY_CHARS, conceptRevision, formatConceptFile, parseConceptFile } from "@x-sage/core/manifest";
 import { parseAtomProposal, parseBodyProposal, parseEdgeProposal } from "@x-sage/core/proposals";
 import { LAYERS, type NativeTermReader, type ProposalLists, type ProposalMergeFile } from "@x-sage/service";
 
 import { ApiError } from "../../../packages/service/src/http.ts";
+import { nativeSlug, publicationActivation, publicationEdges, publicationGraph, record, unavailable } from "./native-publication.ts";
 
 const SERVICE_PATH = "/sage.v1.SageCommandService/";
 const MAX_RESPONSE_BYTES = 128 * 1024;
@@ -35,16 +36,6 @@ const RELATION = {
   "analogous-to": 6,
 } as const;
 
-function unavailable(): Error {
-  return new Error("x-sage-db term read unavailable");
-}
-
-function record(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : undefined;
-}
-
 function positiveDecimal(value: unknown): value is string {
   return typeof value === "string" && /^[1-9][0-9]*$/.test(value);
 }
@@ -63,6 +54,11 @@ function checkBasis(value: unknown, kbUuid: string) {
 }
 
 type Basis = ReturnType<typeof checkBasis>;
+
+function conceptPath(slug: string): string {
+  if (!nativeSlug.safeParse(slug).success) throw new ApiError(400, "Invalid native concept slug");
+  return `/api/concepts/${encodeURIComponent(slug)}`;
+}
 
 function checkResult(data: unknown, kbUuid: string, slug: string): ReadTermTextResponse & { basis: Basis } {
   const row = record(data);
@@ -341,7 +337,7 @@ export function connectNativeTermReader(options: {
   async function exchange(
     method: string,
     payload: ReadTermTextRequest | ReadGraphSnapshotRequest | ReadProposalFilesRequest |
-      CommitCommandRequest | SubmitProposalRequest | ReviewProposalRequest,
+      CommitCommandRequest | SubmitProposalRequest | ReviewProposalRequest | HandshakeRequest,
     token: string,
     signal = AbortSignal.timeout(5000),
     directBody?: string,
@@ -408,6 +404,36 @@ export function connectNativeTermReader(options: {
     return { data };
   }
 
+  async function readPublication(path: string, query: URLSearchParams, signal: AbortSignal, slug?: string) {
+    const url = new URL(path, target);
+    query.set("publication", "true");
+    query.set("kb", options.kbSlug);
+    url.search = query.toString();
+    const response = await fetch(url, {
+      headers: { authorization: `Bearer ${options.token}`, accept: "application/json", "accept-encoding": "identity" },
+      redirect: "error", signal,
+    });
+    const length = response.headers.get("content-length");
+    const encoding = response.headers.get("content-encoding");
+    if (!length || !/^[0-9]+$/.test(length) || Number(length) > MAX_BATCH_RESPONSE_BYTES ||
+        (encoding !== null && encoding !== "identity") ||
+        response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+      await response.body?.cancel();
+      throw unavailable();
+    }
+    const bytes = await response.arrayBuffer();
+    if (bytes.byteLength !== Number(length)) throw unavailable();
+    const row = record(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+    if (response.status === 404 && slug !== undefined && row?.error === `Concept not found: ${slug}`) {
+      // The legacy 404 has no basis. Check the peer's read scope before reporting absence.
+      if (!await readViewBasis(signal)) throw unavailable();
+      return null;
+    }
+    if (response.status === 429) throw new ApiError(503, "Database read exceeded its resource budget");
+    if (response.status !== 200 || !row || !Object.hasOwn(row, "value")) throw unavailable();
+    return { basis: checkBasis(row.basis, options.kbUuid), value: row.value };
+  }
+
   async function readGraph(signal: AbortSignal) {
     const row = record((await read("ReadGraphSnapshot", undefined, signal))?.data);
     const basis = checkBasis(row?.basis, options.kbUuid);
@@ -469,6 +495,39 @@ export function connectNativeTermReader(options: {
       basis, graph, manifest, terms, version: basis.version,
       ...(writeToken === undefined ? {} : { writeBasis: { version: basis.version, terms } }),
     };
+  }
+
+  /**
+   * The current publication, from the private handshake.
+   *
+   * The handshake is the cheapest authenticated call the service exposes: it
+   * reads the durable basis and the rule record, and scans no term or graph. A
+   * caller holding a copy built on an earlier basis can compare the two without
+   * paying for a graph read or a single body load.
+   *
+   * The handshake itself is authorized for any capability, so the reply is only
+   * usable here when the presented credential actually holds `read`: otherwise a
+   * review-only identity could prove a read copy current that it may not read. A
+   * peer that predates the basis field answers `null`, and the caller falls back
+   * to an authorized snapshot instead of trusting a publication it cannot name.
+   */
+  async function readViewBasis(signal = AbortSignal.timeout(5000)): Promise<Basis | null> {
+    const response = await exchange("Handshake", {
+      envelope: {
+        protocolVersion: 1,
+        kbUuid: options.kbUuid,
+        requestId: randomUUID(),
+        deadlineMs: 4500,
+        readSet: [],
+      },
+    }, options.token, signal);
+    if (!response.ok) throw unavailable();
+    const row = record(response.data);
+    const capabilities = row?.capabilities;
+    if (!Array.isArray(capabilities) || !capabilities.every((value) => typeof value === "string")
+        || !capabilities.includes("read")) throw unavailable();
+    if (row?.basis === undefined) return null;
+    return checkBasis(row.basis, options.kbUuid);
   }
 
   async function readDocument(slug: string, signal?: AbortSignal) {
@@ -690,7 +749,7 @@ export function connectNativeTermReader(options: {
       const signal = AbortSignal.timeout(5000);
       const { basis, ...snapshot } = await readGraph(signal);
       const { manifest } = snapshot;
-      if (!includeBodies) return snapshot;
+      if (!includeBodies) return { ...snapshot, basis };
       let total = 0;
       const bodies = new Map<string, string>();
       for (const term of manifest) {
@@ -704,43 +763,56 @@ export function connectNativeTermReader(options: {
         if (total > MAX_VIZ_BODY_BYTES) throw unavailable();
         bodies.set(term.id, doc.body);
       }
-      return { ...snapshot, bodies };
+      return { ...snapshot, basis, bodies };
     },
-    async readActivation(slug) {
+    async readSemanticGraph() {
+      const publication = await readPublication("/api/graph", new URLSearchParams({ semantic: "true" }), AbortSignal.timeout(5000));
+      if (!publication) throw unavailable();
+      return publicationGraph(publication.value);
+    },
+    async readEdges(slug, edgeOptions) {
+      const query = new URLSearchParams({ dir: edgeOptions.direction, derived: String(edgeOptions.derived) });
+      if (edgeOptions.type !== undefined) query.set("type", edgeOptions.type);
+      const publication = await readPublication(`${conceptPath(slug)}/edges`, query, AbortSignal.timeout(5000), slug);
+      return publication === null ? null : publicationEdges(publication.value, slug, edgeOptions);
+    },
+    async readCanonicalActivation(slug, activationOptions) {
       const signal = AbortSignal.timeout(5000);
-      const { basis, graph, manifest } = await readGraph(signal);
-      const term = manifest.find((candidate) => candidate.id === slug);
-      if (term === undefined) return null;
-      const node = graph.nodes.find((candidate) => candidate.id === slug);
+      const query = new URLSearchParams();
+      const { strategy, depth } = activationOptions;
+      if (strategy !== undefined) query.set("strategy", strategy);
+      if (depth !== undefined) {
+        if (!Number.isSafeInteger(depth) || depth < 1) throw new ApiError(400, `Invalid depth: ${depth}`);
+        query.set("depth", String(depth));
+      }
+      const publication = await readPublication(conceptPath(slug), query, signal, slug);
+      if (publication === null) return null;
+      const { facts, frontmatter } = publicationActivation(publication.value, slug, activationOptions);
       const response = await read("ReadTermActivation", slug, signal);
-      // The earlier graph already established this term's presence.
-      if (node === undefined || response === null) throw unavailable();
+      if (response === null) throw unavailable();
       const row = record(response.data);
       const doc = checkResult(row?.text, options.kbUuid, slug);
-      if (!sameBasis(doc.basis, basis)) throw unavailable();
-
-      const edges = graph.edges.filter((edge) => edge.from === slug).map(({ type, target, confidence }) => ({
-        type, target, confidence,
-      }));
-      const frontmatter = ConceptFrontmatterSchema.parse({ ...term, edges });
+      if (!sameBasis(doc.basis, publication.basis) || doc.atom !== facts.node.atom) throw unavailable();
+      const { filePath } = facts.node;
       const molecule = doc.body.trim();
       let raw: string | undefined;
       if (row?.original !== undefined) {
         const archive = decodeOriginal(row.original);
-        const parsed = parseConceptFile(archive, node.filePath);
+        const parsed = parseConceptFile(archive, filePath);
         // This source spelling is usable only if it still describes current
         // content and current authored edges (edge edits may not revise Term).
         if (parsed.molecule === molecule && JSON.stringify(parsed.frontmatter) === JSON.stringify(frontmatter)) {
           raw = archive;
         }
       }
-      raw ??= formatConceptFile({ frontmatter, molecule, filePath: node.filePath });
-      return { graph, raw, molecule, triggers: term.triggers };
+      raw ??= formatConceptFile({ frontmatter, molecule, filePath });
+      return { ...facts, raw, molecule };
     },
     async readTermText(slug) {
       const response = await read("ReadTermText", slug);
       return response === null ? null : checkResult(response.data, options.kbUuid, slug).body;
     },
+    readViewBasis,
     async readProposalFiles() {
       const signal = AbortSignal.timeout(5000);
       const { basis, lists } = await readProposalSnapshot(signal);

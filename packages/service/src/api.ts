@@ -6,7 +6,8 @@ import { mkdir, writeFile, link, unlink } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { ConceptFrontmatterSchema, validateGraph, withKbLock, LockTimeoutError } from '@x-sage/core';
-import { activateInGraph, pathInGraph, type Activation } from "./query.ts";
+import { pathInGraph, type ActivateOptions, type Activation } from "./query.ts";
+import type { EdgeHit } from "./graph.ts";
 import { validateGraphSnapshot } from "./validate.ts";
 import { mergeProposalFiles, ProposalMergeUnresolvedError, type ProposalMergePort } from "./proposal-merge.ts";
 import { vizFacts, vizFromGraph } from "./viz.ts";
@@ -33,7 +34,15 @@ import {
   type BodyReadback,
 } from "@x-sage/core/proposals";
 import { proposalsDir, requireMarkdownSource, type KbContext } from "./kb.ts";
-import { ApiError, json, text, MARKDOWN_TYPE, type ApiResponse } from "./http.ts";
+import { ApiError, json, notModified, text, validator, MARKDOWN_TYPE, type ApiResponse } from "./http.ts";
+import {
+  ifNoneMatchSatisfies,
+  publicationKey,
+  readFixtureTopology,
+  topologyEtag,
+  vizTopologyFromGraph,
+  type PublicationBasis,
+} from "./viz-topology.ts";
 import {
   activate,
   appendFrontier,
@@ -94,6 +103,9 @@ interface NativeGraphWriteBasis {
   terms: ReadonlyMap<string, { id: string; revision: string }>;
 }
 
+/** The committed publication a native read was served from (KB identity plus version/digest). */
+export interface NativeViewBasis extends PublicationBasis {}
+
 /** Operations available to the Bun service for its configured database. */
 export interface NativeCheckpointStore {
   inspect(concept: string, session: number | undefined, withContent: boolean): Promise<{
@@ -120,6 +132,15 @@ export interface NativeTermReader {
   readonly kbSlug: string;
   submitProposal?: NativeProposalSubmitter;
   readonly kbName?: string;
+  /**
+   * The configured database's current publication, from the cheap private handshake.
+   *
+   * Optional because an adapter may predate it; without it a conditional read can
+   * only be answered by reading the graph. `null` means the peer cannot name its
+   * publication (an older deployment), which is also answered from the graph rather
+   * than by trusting a basis nobody stated.
+   */
+  readViewBasis?(): Promise<NativeViewBasis | null>;
   publishArtifacts?(version: string, files: { graph?: string; manifest?: string }): Promise<void>;
   readonly frontier?: {
     read(): Promise<{ revision: bigint; raw: string | null }>;
@@ -131,6 +152,8 @@ export interface NativeTermReader {
     graph: Graph;
     manifest: ManifestRow[];
     version?: string;
+    /** The exact publication this snapshot was read on, when the adapter can name it. */
+    basis?: NativeViewBasis;
     writeBasis?: NativeGraphWriteBasis;
     bodies?: ReadonlyMap<string, string>;
   }>;
@@ -139,7 +162,34 @@ export interface NativeTermReader {
     body: string,
     basis: NativeGraphWriteBasis,
   ): Promise<"committed" | "duplicate" | "conflict" | "invalid" | "unknown">;
-  readActivation?(slug: string): Promise<({ graph: Graph } & Pick<Activation, "raw" | "molecule" | "triggers">) | null>;
+  /**
+   * The database's own semantic view: authored edges, symmetric mirrors and the
+   * rule-profile derivations, with the canonical witness for each derived row.
+   *
+   * Absent means the adapter cannot state these facts. Native dispatch then fails
+   * closed: the Markdown closure is a different algebra (`formal-v1` derives R3
+   * dependencies and widest-support witnesses it never adds), so recomputing it
+   * here would answer a different question under the same route.
+   */
+  readSemanticGraph?(): Promise<Graph>;
+  /**
+   * Edges touching one concept, as the database reports them.
+   *
+   * `null` means the database has no active term with that slug; an empty array
+   * means the term exists and has no matching edge.
+   */
+  readEdges?(
+    slug: string,
+    options: { direction: "in" | "out" | "both"; type?: EdgeType; derived: boolean },
+  ): Promise<EdgeHit[] | null>;
+  /**
+   * Activation over the database's canonical facts.
+   *
+   * The adapter pairs the fact payload with the same-basis concept document, so
+   * `raw`, `molecule` and `triggers` describe the publication the traversal ran
+   * on. `null` means the term is not active.
+   */
+  readCanonicalActivation?(slug: string, options: ActivateOptions): Promise<Activation | null>;
   readProposalFiles?(): Promise<NativeProposalView>;
   readonly proposalMerge?: ProposalMergePort;
   readTermText(slug: string): Promise<string | null>;
@@ -211,6 +261,8 @@ export interface ApiRequest {
   query: Record<string, string | undefined>;
   /** Parsed JSON body for POST/PUT. */
   body?: unknown;
+  /** Request headers this dispatcher must read (currently only revalidation). */
+  headers?: Record<string, string | undefined>;
 }
 
 export type { ApiResponse } from "./http.ts";
@@ -333,6 +385,72 @@ async function frontierRoute(
 }
 
 
+/** `view=topology` selects the metadata-only graph; any other spelling is a client error. */
+function topologyView(query: ApiRequest["query"]): boolean {
+  const view = query.view;
+  if (view === undefined || view === "") return false;
+  if (view === "topology") return true;
+  throw new ApiError(400, `Invalid view: ${view}. Must be topology`);
+}
+
+/**
+ * Representation name for the validator.
+ *
+ * The tag is derived from the publication alone, so the text stats and the JSON
+ * payload of the same publication must not share one: a client that revalidated one
+ * would otherwise be handed the other on a `304`.
+ */
+function topologyRepresentation(format: Format): string {
+  return format === "text" ? "stats" : "json";
+}
+
+/**
+ * Native topology: one cheap authenticated basis read decides `304` before any read
+ * that would rebuild the graph or load a term body.
+ */
+async function nativeTopology(
+  kbId: string,
+  format: Format,
+  reader: NativeTermReader,
+  ifNoneMatch: string | undefined,
+): Promise<ApiResponse> {
+  const representation = topologyRepresentation(format);
+  if (ifNoneMatch !== undefined && reader.readViewBasis) {
+    // The handshake is authenticated with this database's own read credential and
+    // names the publication it was read on, so a stale copy cannot be proved current.
+    const basis = await reader.readViewBasis();
+    if (basis !== null) {
+      const etag = topologyEtag(kbId, representation, publicationKey(basis));
+      if (ifNoneMatchSatisfies(ifNoneMatch, etag)) return notModified(etag);
+    }
+  }
+  if (!reader.readGraphSnapshot) throw new ApiError(503, "Operation is not connected to x-sage-db");
+  // Metadata only: `includeBodies` stays false, so this mode loads no term body at all.
+  const { graph, manifest, basis } = await reader.readGraphSnapshot();
+  const payload = vizTopologyFromGraph(graph, manifest);
+  // The tag names the snapshot's own basis, so a publication landing between the
+  // handshake above and this read answers with the newer payload and the newer tag.
+  const headers = basis === undefined
+    ? undefined
+    : validator(topologyEtag(kbId, representation, publicationKey(basis)));
+  return format === "text" ? text(200, renderVizStats(payload), undefined, headers) : json(200, payload, headers);
+}
+
+/** Markdown topology: a source fingerprint decides `304`; a miss rebuilds from concept files. */
+async function fixtureTopology(
+  ctx: KbContext,
+  format: Format,
+  ifNoneMatch: string | undefined,
+): Promise<ApiResponse> {
+  const representation = topologyRepresentation(format);
+  const topology = await readFixtureTopology(ctx, representation, ifNoneMatch);
+  if (topology.notModified) return notModified(topology.etag);
+  const headers = validator(topology.etag);
+  return format === "text"
+    ? text(200, renderVizStats(topology.payload), undefined, headers)
+    : json(200, topology.payload, headers);
+}
+
 /**
  * Dispatch one API request against a KB.
  *
@@ -446,8 +564,14 @@ export async function handleRequest(
       const frontier = path === "/frontier" && (method === "GET" || method === "POST")
         ? nativeTermReader.frontier
         : undefined;
-      const canActivate = activationMatch !== null && nativeTermReader.readActivation !== undefined;
-      if (!frontier && (method !== "GET" || (!match && !canActivate && !canReadProposals && (!graphRead || !nativeTermReader.readGraphSnapshot)))) {
+      const canActivate = activationMatch !== null && nativeTermReader.readCanonicalActivation !== undefined;
+      // A route is only served when some port on this configured database can
+      // answer it; an edge read has its own port, so it must not require the
+      // whole-snapshot one.
+      const canReadGraph = nativeTermReader.readGraphSnapshot !== undefined ||
+        (edgeMatch !== null && nativeTermReader.readEdges !== undefined) ||
+        (path === "/graph" && nativeTermReader.readSemanticGraph !== undefined);
+      if (!frontier && (method !== "GET" || (!match && !canActivate && !canReadProposals && (!graphRead || !canReadGraph)))) {
         throw new ApiError(503, "Operation is not connected to x-sage-db");
       }
       const slug = match && decodeURIComponent(match[1]!);
@@ -455,13 +579,23 @@ export async function handleRequest(
       const activationSlug = activationMatch && decodeURIComponent(activationMatch[1]!);
       const proposalFile = proposalMatch && decodeURIComponent(proposalMatch[1]!);
       try {
+        if (path === "/graph" && method === "GET" && boolParam(query, "semantic")) {
+          // The database owns its algebra: `formal-v1` derives R3 dependencies and
+          // widest-support witnesses that Markdown closure does not. Recomputing
+          // them from the authored snapshot would answer a different question, so a
+          // port that cannot state the facts fails closed rather than guessing.
+          if (nativeTermReader.readSemanticGraph === undefined) {
+            throw new ApiError(503, "Operation is not connected to x-sage-db");
+          }
+          return json(200, await nativeTermReader.readSemanticGraph());
+        }
         if (proposalRead && nativeTermReader.readProposalFiles) {
           const view = await nativeTermReader.readProposalFiles();
           if (proposalFile !== null) return await proposalDetail(ctx, proposalFile, format, view);
           return format === "text" ? text(200, renderProposals(view.lists)) : json(200, view.lists);
         }
-        if (activationSlug !== null && nativeTermReader.readActivation) {
-          return await conceptActivation(ctx, activationSlug, query, format, nativeTermReader.readActivation.bind(nativeTermReader));
+        if (activationSlug !== null && nativeTermReader.readCanonicalActivation) {
+          return await conceptActivation(ctx, activationSlug, query, format, nativeTermReader);
         }
         if (frontier) {
           return await frontierRoute(
@@ -485,13 +619,13 @@ export async function handleRequest(
             },
           );
         }
+        if (path === "/viz" && method === "GET" && topologyView(query)) {
+          return await nativeTopology(selected.id, format, nativeTermReader, request.headers?.["if-none-match"]);
+        }
+        if (edgeSlug !== null) {
+          return await conceptEdges(ctx, edgeSlug, query, format, nativeTermReader);
+        }
         if (graphRead && nativeTermReader.readGraphSnapshot) {
-          if (edgeSlug !== null) {
-            return await conceptEdges(ctx, edgeSlug, query, format, async () => {
-              const snapshot = await nativeTermReader.readGraphSnapshot!();
-              return snapshot.graph;
-            });
-          }
           const keyword = query.q;
           if (path === "/search" && (keyword === undefined || keyword === "")) {
             throw new ApiError(400, "Missing query parameter: q");
@@ -523,9 +657,7 @@ export async function handleRequest(
             if (bodies === undefined) throw new Error("Missing database bodies");
             return json(200, vizFromGraph(graph, manifest, bodies));
           }
-          if (path === "/graph") {
-            return json(200, boolParam(query, "semantic") ? semanticGraph(graph) : graph);
-          }
+          if (path === "/graph") return json(200, graph);
           if (path === "/manifest") {
             const markdown = formatManifest(manifest);
             return format === "json" ? json(200, { markdown }) : text(200, `${markdown}\n`, MARKDOWN_TYPE);
@@ -665,6 +797,7 @@ async function route(
 
   // ---- visualiser payload ----
   if (path === "/viz" && method === "GET") {
+    if (topologyView(query)) return await fixtureTopology(ctx, format, request.headers?.["if-none-match"]);
     const payload = await buildVizPayload(ctx);
     return format === "text" ? text(200, renderVizStats(payload)) : json(200, payload);
   }
@@ -879,12 +1012,22 @@ async function writeNativeCheckpoint(
   throw new ApiError(503, "Knowledge base is busy; retry after the current write completes");
 }
 
+/**
+ * Activation of one concept.
+ *
+ * With a configured database (native mode) the traversal is the database's own:
+ * it reads the project-wide rule record, so a `formal-v1` database derives R3
+ * dependencies and reports the widest support where Markdown closure finds only
+ * the first hop. Re-deriving that here from the authored snapshot would answer a
+ * different question under the same route, so it is not done: an adapter that
+ * cannot state the facts fails closed rather than serving weaker semantics.
+ */
 async function conceptActivation(
   ctx: KbContext,
   conceptId: string,
   query: ApiRequest["query"],
   format: Format,
-  readActivation?: NativeTermReader["readActivation"],
+  reader?: NativeTermReader,
 ): Promise<ApiResponse> {
   const strategy = query.strategy;
   if (strategy !== undefined && !isActivationStrategy(strategy)) {
@@ -896,18 +1039,20 @@ async function conceptActivation(
     throw new ApiError(400, `Invalid depth: ${depth}`);
   }
 
-  const options = {
+  const options: ActivateOptions = {
     ...(strategy === undefined ? {} : { strategy }),
     ...(depth === undefined ? {} : { depth }),
   };
   let result: Activation;
-  if (readActivation !== undefined) {
-    const source = await readActivation(conceptId);
-    if (source === null) throw new ApiError(404, `Concept not found: ${conceptId}`);
-    const { graph, raw, molecule, triggers } = source;
-    result = activateInGraph(graph, conceptId, { raw, molecule, triggers }, options);
-  } else {
+  if (reader === undefined) {
     result = await activate(ctx, conceptId, options);
+  } else {
+    if (reader.readCanonicalActivation === undefined) {
+      throw new ApiError(503, "Operation is not connected to x-sage-db");
+    }
+    const canonical = await reader.readCanonicalActivation(conceptId, options);
+    if (canonical === null) throw new ApiError(404, `Concept not found: ${conceptId}`);
+    result = canonical;
   }
 
   if (format === "markdown") {
@@ -922,12 +1067,20 @@ async function conceptActivation(
   return json(200, { ...rest, markdown: raw });
 }
 
+/**
+ * Edges touching one concept.
+ *
+ * The two views answer different questions from different bases: with `derived`
+ * the database's rule profile decides what follows, without it only authored
+ * assertions plus the symmetric mirror an author's single direction implies.
+ * The database reports both, so neither is recomputed here.
+ */
 async function conceptEdges(
   ctx: KbContext,
   conceptId: string,
   query: ApiRequest["query"],
   format: Format,
-  loadGraph?: () => Promise<Graph>,
+  reader?: NativeTermReader,
 ): Promise<ApiResponse> {
   const directionRaw = query.dir ?? "both";
   if (directionRaw !== "in" && directionRaw !== "out" && directionRaw !== "both") {
@@ -947,19 +1100,27 @@ async function conceptEdges(
 
   // Symmetric completion always applies so one asserted tension is visible from
   // both ends; closure is opt-in because it is inference, not authorship.
-  // Starting from the semantic graph would keep closure edges even when they
-  // were not asked for, so the two views are built from their own base.
   const derived = boolParam(query, "derived");
   const edgeQuery = { ...(type === undefined ? {} : { type }), direction };
 
-  const graph = await (loadGraph ? loadGraph() : buildGraph(ctx));
-  if (!graph.nodes.some((node) => node.id === conceptId)) {
-    throw new ApiError(404, `Concept not found: ${conceptId}`);
+  let hits: EdgeHit[];
+  if (reader === undefined) {
+    const graph = await buildGraph(ctx);
+    if (!graph.nodes.some((node) => node.id === conceptId)) {
+      throw new ApiError(404, `Concept not found: ${conceptId}`);
+    }
+    const view = derived
+      ? semanticGraph(graph)
+      : { nodes: graph.nodes, edges: completeSymmetricEdges(graph).edges };
+    hits = queryEdges(view, conceptId, edgeQuery);
+  } else {
+    if (reader.readEdges === undefined) {
+      throw new ApiError(503, "Operation is not connected to x-sage-db");
+    }
+    const found = await reader.readEdges(conceptId, { ...edgeQuery, derived });
+    if (found === null) throw new ApiError(404, `Concept not found: ${conceptId}`);
+    hits = found;
   }
-  const view = derived
-    ? semanticGraph(graph)
-    : { nodes: graph.nodes, edges: completeSymmetricEdges(graph).edges };
-  const hits = queryEdges(view, conceptId, edgeQuery);
 
   return format === "text"
     ? text(200, renderEdges(conceptId, hits))

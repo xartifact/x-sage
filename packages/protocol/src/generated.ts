@@ -408,7 +408,15 @@ export interface HandshakeResponse {
    * "probably fine".
    */
   capabilities: string[];
-  limits: Limits | undefined;
+  limits:
+    | Limits
+    | undefined;
+  /**
+   * The committed publication this reply was read on. A caller may compare it to the
+   * basis its own copy was built from, so a cheaper method than a graph read can
+   * decide whether that copy is still current.
+   */
+  basis: ViewBasis | undefined;
 }
 
 /** Ceilings the deployment reports. Advisory to a client; the server enforces its own. */

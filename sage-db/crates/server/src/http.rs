@@ -922,6 +922,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn publication_envelope_renders_inside_the_batch_extent_above_the_single_reply_extent() {
+        use sage_db_store::lease::AttemptLedger;
+        use sage_db_types::query::RunToCompletion;
+
+        let mut ledger = AttemptLedger::open(
+            super::MAX_BATCH_RESPONSE as u64,
+            1_000_000,
+            &RunToCompletion,
+        )
+        .unwrap();
+        let mut batch = super::batch_response_buffer(&mut ledger).ok().unwrap();
+        // A sparse 205-term graph whose atoms are 190 CJK characters each. The
+        // canonical projection (with its other node fields) exceeds the 128 KiB
+        // single-reply extent and must still render inside the batch extent.
+        let atom = "\u{754c}".repeat(190);
+        let nodes = (0..205)
+            .map(|index| {
+                serde_json::json!({
+                    "id": format!("concept-{index}"),
+                    "atom": atom,
+                    "layer": 2u8,
+                    "domain": ["product", "personal-thought"],
+                    "confidence": "confirmed",
+                    "filePath": format!("concepts/L2-support/concept-{index}.md"),
+                })
+            })
+            .collect::<Vec<_>>();
+        let value = serde_json::json!({
+            "basis": {
+                "kbUuid": "11".repeat(16),
+                "version": "7",
+                "manifestSha256": "ab".repeat(32),
+            },
+            "value": {"nodes": nodes, "edges": []},
+        });
+        let rendered = super::render_prepaid(&mut batch, &mut ledger, |out| {
+            serde_json::to_writer(out, &value).map_err(std::io::Error::from)
+        })
+        .unwrap();
+        assert!(rendered.len() > super::MAX_RESPONSE);
+        assert!(rendered.len() < super::MAX_BATCH_RESPONSE);
+    }
+
     fn parse(raw: &[u8]) -> Result<super::Head<'_>, Failure> {
         let end = raw.windows(4).position(|part| part == b"\r\n\r\n").unwrap() + 4;
         parse_head(raw, end)

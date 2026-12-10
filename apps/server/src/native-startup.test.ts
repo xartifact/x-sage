@@ -89,7 +89,9 @@ test("startup checks product coverage, release identity, and the exact scope of 
       .toEqual([{ id: "default", name: "Authoritative DB name", isDefault: true }]);
     const reader = native.catalog.knowledgeBases[0]!.reader;
     expect(reader.createConcept).toBeFunction();
-    expect(reader.readActivation).toBeFunction();
+    expect(reader.readCanonicalActivation).toBeFunction();
+    expect(reader.readSemanticGraph).toBeFunction();
+    expect(reader.readEdges).toBeFunction();
     expect(reader.readGraphSnapshot).toBeFunction();
     expect(reader.publishArtifacts).toBeFunction();
     expect(reader.frontier?.read).toBeFunction();
@@ -148,8 +150,12 @@ test("startup checks product coverage, release identity, and the exact scope of 
     expect(await running?.health()).toMatchObject({ mode: "active", ok: true, databaseReady: true });
     expect(new Set(observations)).toEqual(new Set(["read", "write_aux", "write_concept", "propose", "review"]));
 
-    const { readActivation: _omitted, ...partial } = reader;
+    const { readCanonicalActivation: _omitted, ...partial } = reader;
     expect(() => requireActiveCoverage(partial)).toThrow("activation");
+    const { readSemanticGraph: _graph, ...withoutGraph } = complete;
+    expect(() => requireActiveCoverage(withoutGraph)).toThrow("semantic graph");
+    const { readEdges: _edges, ...withoutEdges } = complete;
+    expect(() => requireActiveCoverage(withoutEdges)).toThrow("edge projections");
     const candidateWithoutActivation = createApp({ kbRoot: directory, nativeTermReader: partial });
     expect((await candidateWithoutActivation.request("/api/health")).status).toBe(503);
     expect((await candidateWithoutActivation.request("/api/concepts/decision")).status).toBe(503);

@@ -175,3 +175,48 @@ fn a_pass_under_legacy_rules_cannot_approve_an_equal_layer_definition_under_form
         }
     }
 }
+
+/// Validation on its own pays once, refuses an invalid graph, and is then free.
+///
+/// The projections can reach a request that evaluates no source at all, so the pass has
+/// to be available without a query. It must charge its real work on the cold call, report
+/// nothing on a warm one, and never record success for a graph the profile rejects.
+#[test]
+fn validation_alone_charges_once_and_costs_nothing_when_warm() {
+    let (raw, _terms) = diamond(RuleProfile::FormalV1);
+    let graph = ValidatedGraph::new(raw);
+
+    let mut cold = Work::new(Budget::DEFAULT);
+    graph.validate(&RunToCompletion, &mut cold).unwrap();
+    assert!(cold.steps() > 0 && cold.work_bytes() > 0);
+
+    let mut warm = Work::new(Budget::DEFAULT);
+    graph.validate(&RunToCompletion, &mut warm).unwrap();
+    assert_eq!(
+        (
+            warm.steps(),
+            warm.work_rows(),
+            warm.work_bytes(),
+            warm.proof_nodes()
+        ),
+        (0, 0, 0, 0),
+        "a retained pass must not be paid for twice"
+    );
+
+    // A cold invalid graph is refused and stays unchecked, so the next call checks again.
+    let mut b = Builder::new(RuleProfile::LegacyV1);
+    let outer = b.term(SemanticLayer::L1);
+    let inner = b.term(SemanticLayer::L2);
+    b.edge_c(outer, RelationId::IsA, inner);
+    let invalid = ValidatedGraph::new(b.build());
+    for _ in 0..2 {
+        assert!(matches!(
+            invalid.validate(&RunToCompletion, &mut Work::new(Budget::DEFAULT)),
+            Err(QueryError::InvalidRequest { .. })
+        ));
+    }
+    assert!(matches!(
+        invalid.validate(&Stop, &mut Work::new(Budget::DEFAULT)),
+        Err(QueryError::Stopped(ControlStop::Cancelled))
+    ));
+}

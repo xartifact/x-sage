@@ -27,7 +27,7 @@ apps/cli (REST client)   apps/viz (SPA, /api/viz)
   由 `apps/server` 转成 HTTP。CLI 与 server 因此不可能各说各话。
 - `apps/cli` 只做 argv → 请求路径的映射，外加退出码；渲染全部在服务端。
   在 CLI 里加渲染逻辑 = 制造第二条真源。
-- `apps/viz` 只从 `/api/viz` 取数，不自己读 KB。
+- `apps/viz` 不读 KB 文件。图谱走 `GET /api/viz?view=topology`：同一份 nodes/edges/meta，但不含 `molecule`；前端带 `If-None-Match` 复用它上次拿到的 `ETag`，命中就收 `304`（校验符是当前发布本身，不是 TTL），选中概念时才单独取 `GET /api/concepts/<id>/body`。完整的 `GET /api/viz`（含 `molecule`）保留为兼容面，供旧客户端与导出使用。
 - 任何「让客户端读本地 KB 文件」的改动都违反主约束，无论多方便。
 
 改语义之前先读 [docs/architecture.md](docs/architecture.md)、
@@ -67,13 +67,18 @@ x-sage status    # authority: "sage-db" | "markdown", mode, databaseReady
    派生逆边会造出假环。
 2. **`contradicts` 不是 `owl:disjointWith`**，不做互斥校验。一个概念可以同时是 X 的特例
    又与 X 对立（`goal-drift`、`latent-goal`、`pseudo-need` 正是如此）。这是 KB 最有价值的结构。
-3. **置信度沿路径取最弱**（`confirmed > hypothetical > contested`）。派生结论的可信度不高于
-   链上最弱一环。
+3. **置信度沿路径取最弱**（`confirmed > hypothetical > contested`），**同类事实存在多条独立路径时取最强**。
+   派生结论的可信度不高于其最佳证明链上最弱一环。native 模式由数据库规则按全部支撑计算
+   （`formal-v1` 的最宽菱形即多路径取 max）；Bun 的 Markdown 闭包只记首次 BFS 命中的一条见证，
+   两者对同一事实可能给出不同置信度，以数据库为准。
 
 其他必须守住的：
 
 - `depends-on` 的传递闭包决定**加载顺序**，推理是路径依赖的。
-- `activate` 只沿**出边**遍历。入向问题必须用 `edges <id> --dir in`；这不是性能优化，是语义正确性。
+- `activate` 的遍历是**双向**的：邻居集合按边两端扩展（Rust `Projection::visit` 与 Bun `traverse`
+  都是 `direction: both`）。但 `REQUIRES`（`depends-on` 闭包）与 `LOAD-NEXT`（`enables`）只列出
+  **出边**。要显式看「谁指向 X」，用 `edges <id> --dir in`；它给出带方向的入向命中，
+  `activate` 的邻居列表不区分方向。
 - 正文（molecule）不参与 `graph.json` / `MANIFEST.md` 生成，合并正文提案后无需重建产物。
 - 写 KB 文件一律 `writeFileAtomic`（同目录临时文件 + rename），并发合并走 `withKbLock`。
   裸 `writeFile` 会截断后写入，崩溃即留下不可解析的概念文件。

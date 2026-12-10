@@ -104,7 +104,9 @@ export function requireActiveCoverage(reader: NativeTermReader): void {
   if (!reader.checkpoints) missing.push("checkpoint");
   if (!reader.publishArtifacts) missing.push("projection");
   if (!reader.createConcept) missing.push("concept create");
-  if (!reader.readActivation) missing.push("activation");
+  if (!reader.readCanonicalActivation) missing.push("canonical activation");
+  if (!reader.readSemanticGraph) missing.push("semantic graph");
+  if (!reader.readEdges) missing.push("edge projections");
   if (!reader.readGraphSnapshot) missing.push("graph reads");
 
   if (!reader.readProposalFiles) missing.push("proposal list/detail");
